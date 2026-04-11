@@ -1,0 +1,968 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+PROGRAM_NAME="$(basename "$0")"
+DEFAULT_OPENAI_MODEL="gpt-5.4-mini"
+OPENAI_MODEL="${GITSTATUS_OPENAI_MODEL:-$DEFAULT_OPENAI_MODEL}"
+OPENAI_API_BASE="${GITSTATUS_OPENAI_API_BASE:-https://api.openai.com/v1}"
+OPENAI_RESPONSES_URL="${OPENAI_API_BASE%/}/responses"
+OPENAI_TIMEOUT_SECONDS="${GITSTATUS_OPENAI_TIMEOUT_SECONDS:-90}"
+OPENAI_MAX_INPUT_CHARS="${GITSTATUS_OPENAI_MAX_INPUT_CHARS:-18000}"
+COLOR_ENABLED=0
+RESET=''
+BOLD=''
+DIM=''
+RED=''
+GREEN=''
+YELLOW=''
+BLUE=''
+MAGENTA=''
+CYAN=''
+
+init_formatting() {
+  local color_mode="${GITSTATUS_COLOR:-auto}"
+
+  if [[ "$color_mode" == 'always' ]]; then
+    COLOR_ENABLED=1
+  elif [[ -n "${NO_COLOR:-}" || "$color_mode" == 'never' ]]; then
+    COLOR_ENABLED=0
+  elif [[ -t 1 ]]; then
+    COLOR_ENABLED=1
+  else
+    COLOR_ENABLED=0
+  fi
+
+  if [[ "$COLOR_ENABLED" -eq 1 ]]; then
+    RESET=$'\033[0m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    RED=$'\033[31m'
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    BLUE=$'\033[34m'
+    MAGENTA=$'\033[35m'
+    CYAN=$'\033[36m'
+  fi
+}
+
+style_text() {
+  local style="$1"
+  shift
+  printf '%s%s%s' "$style" "$*" "$RESET"
+}
+
+print_field() {
+  local label="$1"
+  local value="$2"
+  local value_style="${3:-}"
+
+  printf '%s %s\n' "$(style_text "$BOLD" "$label")" "$(style_text "$value_style" "$value")"
+}
+
+section_heading() {
+  style_text "${BOLD}${CYAN}" "$1"
+}
+
+usage() {
+  printf '%s\n' "$(section_heading "Usage")"
+  printf '  %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")"
+  printf '  %s %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--list")"
+  printf '  %s %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--commit")"
+  printf '  %s %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--squash")"
+  printf '  %s %s\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--help")"
+  printf '\n'
+  printf '%s\n' "$(section_heading "Behavior")"
+  printf '  %s\n' "If path is a git repository (default: .), show detailed status for that repo."
+  printf '  %s\n' "If path is not a git repository, inspect first-level directories and report any repo summaries."
+  printf '  %s\n' "--list prints one compact line per repository."
+  printf '  %s\n' "--commit and --squash require a single target repository."
+  printf '\n'
+  printf '%s\n' "$(section_heading "Environment")"
+  printf '  %-30s %s\n' "OPENAI_API_KEY" "Required for --commit and --squash"
+  printf '  %-30s %s\n' "GITSTATUS_OPENAI_MODEL" "Override model (default: ${DEFAULT_OPENAI_MODEL})"
+  printf '  %-30s %s\n' "GITSTATUS_OPENAI_API_BASE" "Override API base (default: ${OPENAI_API_BASE})"
+  printf '  %-30s %s\n' "GITSTATUS_OPENAI_TIMEOUT_SECONDS" ""
+  printf '  %-30s %s\n' "GITSTATUS_OPENAI_MAX_INPUT_CHARS" ""
+  printf '  %-30s %s\n' "GITSTATUS_COLOR" "auto, always, or never"
+  printf '  %-30s %s\n' "NO_COLOR" "Disable ANSI styling unless GITSTATUS_COLOR=always"
+}
+
+die() {
+  printf '%s %s\n' "$(style_text "${BOLD}${RED}" "Error:")" "$*" >&2
+  exit 1
+}
+
+note() {
+  printf '%s\n' "$*"
+}
+
+warn() {
+  printf '%s %s\n' "$(style_text "${BOLD}${YELLOW}" "Warning:")" "$*" >&2
+}
+
+trim() {
+  printf '%s' "$1" | awk '{$1=$1; print}'
+}
+
+sanitize_one_line() {
+  printf '%s' "$1" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'
+}
+
+require_commands() {
+  local cmd
+  for cmd in "$@"; do
+    command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd"
+  done
+}
+
+canonical_dir() {
+  (
+    cd "$1" >/dev/null 2>&1
+    /bin/pwd -P
+  ) || return 1
+}
+
+repo_root_for_path() {
+  git -C "$1" rev-parse --show-toplevel 2>/dev/null || return 1
+}
+
+path_is_repo_context() {
+  git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1
+}
+
+path_is_repo_root() {
+  local input_dir repo_root
+
+  input_dir="$(canonical_dir "$1")" || return 1
+  repo_root="$(repo_root_for_path "$1")" || return 1
+  repo_root="$(canonical_dir "$repo_root")" || return 1
+  [[ "$input_dir" == "$repo_root" ]]
+}
+
+repo_is_bare() {
+  [[ "$(git -C "$1" rev-parse --is-bare-repository 2>/dev/null || printf 'false')" == 'true' ]]
+}
+
+collect_first_level_repo_roots() {
+  local base_dir="$1"
+  local child repo_root child_abs repo_abs
+
+  while IFS= read -r -d '' child; do
+    repo_root="$(repo_root_for_path "$child")" || continue
+    child_abs="$(canonical_dir "$child")" || continue
+    repo_abs="$(canonical_dir "$repo_root")" || continue
+    [[ "$child_abs" == "$repo_abs" ]] || continue
+    repo_is_bare "$repo_abs" && continue
+    printf '%s\n' "$repo_abs"
+  done < <(find "$base_dir" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+}
+
+count_nonempty_lines() {
+  local input="$1"
+  if [[ -z "$input" ]]; then
+    printf '0'
+  else
+    printf '%s\n' "$input" | awk 'NF { count += 1 } END { print count + 0 }'
+  fi
+}
+
+print_heading() {
+  printf '\n%s\n' "$(section_heading "$1")"
+}
+
+repo_name() {
+  basename "$1"
+}
+
+branch_name() {
+  if git -C "$1" symbolic-ref --quiet --short HEAD >/dev/null 2>&1; then
+    git -C "$1" symbolic-ref --quiet --short HEAD
+  else
+    git -C "$1" rev-parse --short HEAD
+  fi
+}
+
+upstream_name() {
+  git -C "$1" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true
+}
+
+upstream_ahead_behind() {
+  local repo="$1"
+  local upstream="$2"
+
+  if [[ -z "$upstream" ]]; then
+    printf '0 0'
+  else
+    git -C "$repo" rev-list --left-right --count "${upstream}...HEAD"
+  fi
+}
+
+status_lines() {
+  git -C "$1" status --short
+}
+
+staged_name_status() {
+  git -C "$1" diff --cached --name-status
+}
+
+unstaged_name_status() {
+  git -C "$1" diff --name-status
+}
+
+untracked_files() {
+  git -C "$1" ls-files --others --exclude-standard
+}
+
+conflicted_files() {
+  git -C "$1" diff --name-only --diff-filter=U
+}
+
+staged_count() {
+  count_nonempty_lines "$(staged_name_status "$1")"
+}
+
+unstaged_count() {
+  count_nonempty_lines "$(unstaged_name_status "$1")"
+}
+
+untracked_count() {
+  count_nonempty_lines "$(untracked_files "$1")"
+}
+
+conflicted_count() {
+  count_nonempty_lines "$(conflicted_files "$1")"
+}
+
+status_entry_count() {
+  count_nonempty_lines "$(status_lines "$1")"
+}
+
+sync_summary() {
+  local repo="$1"
+  local upstream="$2"
+  local behind ahead counts
+
+  if [[ -z "$upstream" ]]; then
+    printf 'no upstream configured'
+    return
+  fi
+
+  counts="$(upstream_ahead_behind "$repo" "$upstream")"
+  read -r behind ahead <<< "$counts"
+
+  if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
+    printf 'synced with %s' "$upstream"
+  else
+    printf 'ahead %s, behind %s relative to %s' "$ahead" "$behind" "$upstream"
+  fi
+}
+
+sync_color() {
+  local repo="$1"
+  local upstream="$2"
+  local behind ahead counts
+
+  if [[ -z "$upstream" ]]; then
+    printf '%s' "$YELLOW"
+    return
+  fi
+
+  counts="$(upstream_ahead_behind "$repo" "$upstream")"
+  read -r behind ahead <<< "$counts"
+
+  if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
+    printf '%s' "$GREEN"
+  elif [[ "$behind" -gt 0 ]]; then
+    printf '%s' "$RED"
+  else
+    printf '%s' "$YELLOW"
+  fi
+}
+
+working_tree_summary() {
+  local repo="$1"
+  local staged unstaged untracked conflicts entries
+
+  staged="$(staged_count "$repo")"
+  unstaged="$(unstaged_count "$repo")"
+  untracked="$(untracked_count "$repo")"
+  conflicts="$(conflicted_count "$repo")"
+  entries="$(status_entry_count "$repo")"
+
+  if [[ "$entries" -eq 0 ]]; then
+    printf 'clean working tree'
+  else
+    printf '%s status entries (%s staged, %s unstaged, %s untracked, %s conflicted)' \
+      "$entries" "$staged" "$unstaged" "$untracked" "$conflicts"
+  fi
+}
+
+working_tree_color() {
+  local repo="$1"
+  local conflicts entries
+
+  conflicts="$(conflicted_count "$repo")"
+  entries="$(status_entry_count "$repo")"
+
+  if [[ "$conflicts" -gt 0 ]]; then
+    printf '%s' "$RED"
+  elif [[ "$entries" -eq 0 ]]; then
+    printf '%s' "$GREEN"
+  else
+    printf '%s' "$YELLOW"
+  fi
+}
+
+sync_compact_summary() {
+  local repo="$1"
+  local upstream="$2"
+  local behind ahead counts
+
+  if [[ -z "$upstream" ]]; then
+    printf 'no-upstream'
+    return
+  fi
+
+  counts="$(upstream_ahead_behind "$repo" "$upstream")"
+  read -r behind ahead <<< "$counts"
+
+  if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
+    printf 'synced %s' "$upstream"
+  else
+    printf '+%s/-%s %s' "$ahead" "$behind" "$upstream"
+  fi
+}
+
+working_tree_compact_summary() {
+  local repo="$1"
+  local staged unstaged untracked conflicts entries
+
+  staged="$(staged_count "$repo")"
+  unstaged="$(unstaged_count "$repo")"
+  untracked="$(untracked_count "$repo")"
+  conflicts="$(conflicted_count "$repo")"
+  entries="$(status_entry_count "$repo")"
+
+  if [[ "$entries" -eq 0 ]]; then
+    printf 'clean'
+  else
+    printf 'dirty s:%s u:%s ?:%s !:%s' "$staged" "$unstaged" "$untracked" "$conflicts"
+  fi
+}
+
+unpushed_commit_log() {
+  local repo="$1"
+  local upstream="$2"
+
+  [[ -n "$upstream" ]] || return 0
+  git -C "$repo" log --reverse --date=iso-strict-local --pretty=format:'%ad  %h  %s' "${upstream}..HEAD"
+}
+
+print_compact_repo_status() {
+  local repo="$1"
+  local upstream sync worktree staged unstaged untracked conflicts entries
+
+  upstream="$(upstream_name "$repo")"
+  sync="$(sync_summary "$repo" "$upstream")"
+  worktree="$(working_tree_summary "$repo")"
+  staged="$(staged_count "$repo")"
+  unstaged="$(unstaged_count "$repo")"
+  untracked="$(untracked_count "$repo")"
+  conflicts="$(conflicted_count "$repo")"
+  entries="$(status_entry_count "$repo")"
+
+  printf '%s\n' "$(style_text "${BOLD}${MAGENTA}" "$(repo_name "$repo")")"
+  print_field "  path:" "$repo" "$DIM"
+  print_field "  branch:" "$(branch_name "$repo")" "$BLUE"
+
+  if [[ "$entries" -eq 0 && "$sync" == synced* ]]; then
+    print_field "  status:" "clean and ${sync}" "$GREEN"
+  else
+    print_field "  sync:" "$sync" "$(sync_color "$repo" "$upstream")"
+    print_field "  changes:" "$worktree" "$(working_tree_color "$repo")"
+    if [[ "$entries" -ne 0 || "$conflicts" -ne 0 ]]; then
+      print_field "  detail:" "${staged} staged, ${unstaged} unstaged, ${untracked} untracked, ${conflicts} conflicted" "$DIM"
+    fi
+  fi
+}
+
+print_list_repo_status() {
+  local repo="$1"
+  local upstream sync worktree sync_style worktree_style
+
+  upstream="$(upstream_name "$repo")"
+  sync="$(sync_compact_summary "$repo" "$upstream")"
+  worktree="$(working_tree_compact_summary "$repo")"
+  sync_style="$(sync_color "$repo" "$upstream")"
+  worktree_style="$(working_tree_color "$repo")"
+
+  printf '%s | %s | %s | %s\n' \
+    "$(style_text "${BOLD}${MAGENTA}" "$(repo_name "$repo")")" \
+    "$(style_text "$BLUE" "$(branch_name "$repo")")" \
+    "$(style_text "$sync_style" "$sync")" \
+    "$(style_text "$worktree_style" "$worktree")"
+}
+
+print_name_status_block() {
+  local title="$1"
+  local content="$2"
+
+  [[ -n "$content" ]] || return 0
+  printf '%s\n' "$(style_text "${BOLD}${CYAN}" "$title")"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    printf '  %s%s%s\n' "$DIM" "$line" "$RESET"
+  done <<< "$content"
+}
+
+print_plain_file_block() {
+  local title="$1"
+  local content="$2"
+
+  [[ -n "$content" ]] || return 0
+  printf '%s\n' "$(style_text "${BOLD}${CYAN}" "$title")"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    printf '  %s%s%s\n' "$DIM" "$line" "$RESET"
+  done <<< "$content"
+}
+
+print_detailed_repo_status() {
+  local repo="$1"
+  local upstream sync worktree commits staged unstaged untracked conflicts
+
+  upstream="$(upstream_name "$repo")"
+  sync="$(sync_summary "$repo" "$upstream")"
+  worktree="$(working_tree_summary "$repo")"
+  commits="$(unpushed_commit_log "$repo" "$upstream")"
+  staged="$(staged_name_status "$repo")"
+  unstaged="$(unstaged_name_status "$repo")"
+  untracked="$(untracked_files "$repo")"
+  conflicts="$(conflicted_files "$repo")"
+
+  print_field "Repository:" "$(repo_name "$repo")" "${BOLD}${MAGENTA}"
+  print_field "Location:" "$repo" "$DIM"
+  print_field "Branch:" "$(branch_name "$repo")" "$BLUE"
+  if [[ -n "$upstream" ]]; then
+    print_field "Upstream:" "$upstream" "$BLUE"
+  else
+    print_field "Upstream:" "none" "$YELLOW"
+  fi
+  print_field "Remote sync:" "$sync" "$(sync_color "$repo" "$upstream")"
+  print_field "Working tree:" "$worktree" "$(working_tree_color "$repo")"
+
+  print_name_status_block "Staged files:" "$staged"
+  print_name_status_block "Unstaged files:" "$unstaged"
+  print_plain_file_block "Untracked files:" "$untracked"
+  print_plain_file_block "Conflicted files:" "$conflicts"
+  print_plain_file_block "Unpushed commits:" "$commits"
+
+  if [[ -n "$staged" ]]; then
+    print_heading "Staged diffstat:"
+    git -C "$repo" diff --cached --stat | sed "s/^/${DIM}/; s/\$/${RESET}/"
+  fi
+
+  if [[ -n "$unstaged" ]]; then
+    print_heading "Unstaged diffstat:"
+    git -C "$repo" diff --stat | sed "s/^/${DIM}/; s/\$/${RESET}/"
+  fi
+}
+
+prompt_yes_no() {
+  local prompt="$1"
+  local default_choice="$2"
+  local answer="" prompt_suffix=""
+
+  case "$default_choice" in
+    Y) prompt_suffix='[Y/n]' ;;
+    N) prompt_suffix='[y/N]' ;;
+    *) die "Invalid default choice for prompt_yes_no: $default_choice" ;;
+  esac
+
+  while true; do
+    read -r -p "$(style_text "${BOLD}${BLUE}" "$prompt") $(style_text "$DIM" "$prompt_suffix") " answer || return 1
+    answer="$(trim "$answer")"
+
+    if [[ -z "$answer" ]]; then
+      [[ "$default_choice" == "Y" ]] && return 0 || return 1
+    fi
+
+    case "$answer" in
+      y|Y|yes|YES|Yes) return 0 ;;
+      n|N|no|NO|No) return 1 ;;
+      *) printf '%s\n' "$(style_text "${YELLOW}" "Please answer y or n.")" >&2 ;;
+    esac
+  done
+}
+
+truncate_text() {
+  local input="$1"
+  local limit="$2"
+
+  if [[ "${#input}" -le "$limit" ]]; then
+    printf '%s' "$input"
+  else
+    printf '%s\n\n[Truncated by gitstatus after %s characters.]' "${input:0:limit}" "$limit"
+  fi
+}
+
+ensure_openai_config() {
+  require_commands curl jq
+  [[ -n "${OPENAI_API_KEY:-}" ]] || die "OPENAI_API_KEY must be set for this operation"
+}
+
+openai_complete() {
+  local system_prompt="$1"
+  local user_prompt="$2"
+  local payload response output
+
+  ensure_openai_config
+  payload="$(
+    jq -n \
+      --arg model "$OPENAI_MODEL" \
+      --arg system_prompt "$system_prompt" \
+      --arg user_prompt "$user_prompt" \
+      '{
+        model: $model,
+        max_output_tokens: 300,
+        text: {
+          format: {
+            type: "text"
+          }
+        },
+        input: [
+          {
+            role: "system",
+            content: [
+              {
+                type: "input_text",
+                text: $system_prompt
+              }
+            ]
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: $user_prompt
+              }
+            ]
+          }
+        ]
+      }'
+  )"
+
+  response="$(
+    curl \
+      --silent \
+      --show-error \
+      --fail-with-body \
+      --max-time "$OPENAI_TIMEOUT_SECONDS" \
+      -H "Authorization: Bearer ${OPENAI_API_KEY}" \
+      -H 'Content-Type: application/json' \
+      -d "$payload" \
+      "$OPENAI_RESPONSES_URL"
+  )" || die "OpenAI request failed"
+
+  output="$(
+    printf '%s' "$response" | jq -r '
+      .output_text //
+      ([.output[]? | select(.type == "message") | .content[]? | select(.type == "output_text") | .text] | join("\n"))
+    '
+  )"
+
+  [[ -n "$output" && "$output" != "null" ]] || die "OpenAI response did not include text output"
+  printf '%s' "$output"
+}
+
+tracked_file_exists() {
+  git -C "$1" ls-files --error-unmatch -- "$2" >/dev/null 2>&1
+}
+
+relative_diff_for_file() {
+  local repo="$1"
+  local file="$2"
+  local diff=""
+
+  if tracked_file_exists "$repo" "$file"; then
+    diff="$(git -C "$repo" diff --binary --no-color -- "$file" || true)"
+    if [[ -z "$diff" ]]; then
+      diff="$(git -C "$repo" diff --summary -- "$file" || true)"
+    fi
+  else
+    diff="$(git diff --no-index --binary --no-color -- /dev/null "$repo/$file" 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$diff" ]]; then
+    diff="No diff content available for ${file}."
+  fi
+
+  truncate_text "$diff" "$OPENAI_MAX_INPUT_CHARS"
+}
+
+collect_commit_review_candidates() {
+  local repo="$1"
+  local -a files=()
+  local line exists
+
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    files+=("$line")
+  done < <(git -C "$repo" diff --name-only)
+
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    exists=0
+    local item
+    if [[ "${#files[@]}" -gt 0 ]]; then
+      for item in "${files[@]}"; do
+        if [[ "$item" == "$line" ]]; then
+          exists=1
+          break
+        fi
+      done
+    fi
+    [[ "$exists" -eq 1 ]] || files+=("$line")
+  done < <(git -C "$repo" ls-files --others --exclude-standard)
+
+  if [[ "${#files[@]}" -gt 0 ]]; then
+    printf '%s\n' "${files[@]}"
+  fi
+}
+
+print_staged_change_overview() {
+  local repo="$1"
+  local names
+
+  names="$(staged_name_status "$repo")"
+  [[ -n "$names" ]] || return 0
+
+  printf 'Staged changes:\n'
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    printf '  %s%s%s\n' "$DIM" "$line" "$RESET"
+  done <<< "$names"
+  git -C "$repo" diff --cached --stat | sed "s/^/${DIM}/; s/\$/${RESET}/"
+}
+
+default_upstream_remote() {
+  local upstream="$1"
+  printf '%s' "${upstream%%/*}"
+}
+
+default_upstream_branch() {
+  local upstream="$1"
+  printf '%s' "${upstream#*/}"
+}
+
+prompt_commit_message() {
+  local suggested="$1"
+  local response=""
+
+  read -r -p "$(style_text "${BOLD}${BLUE}" "Commit message") $(style_text "$DIM" "[${suggested}]") " response || true
+  response="$(sanitize_one_line "$response")"
+  if [[ -z "$response" ]]; then
+    printf '%s' "$suggested"
+  else
+    printf '%s' "$response"
+  fi
+}
+
+run_commit_flow() {
+  local repo="$1"
+  local candidates_raw="" upstream selected_summary bullets message diff_payload file_summary
+  local -a candidates=()
+  local -a selected=()
+  local file commit_hash push_done
+
+  candidates_raw="$(collect_commit_review_candidates "$repo")"
+  if [[ -n "$candidates_raw" ]]; then
+    while IFS= read -r file; do
+      [[ -n "$file" ]] || continue
+      candidates+=("$file")
+    done <<< "$candidates_raw"
+  fi
+
+  if [[ "${#candidates[@]}" -eq 0 ]]; then
+    note "$(style_text "$YELLOW" "No unstaged or untracked files to review.")"
+  else
+    for file in "${candidates[@]}"; do
+      printf '\n'
+      printf '%s %s\n' "$(style_text "${BOLD}${CYAN}" "File:")" "$(style_text "${MAGENTA}" "$file")"
+      diff_payload="$(relative_diff_for_file "$repo" "$file")"
+      file_summary="$(
+        openai_complete \
+          "You summarize git diffs for developers. Respond in at most three sentences, no bullets, and stay concrete." \
+          "Summarize the git diff for this file in at most three sentences.\n\nRepository: ${repo}\nFile: ${file}\n\nDiff:\n${diff_payload}"
+      )"
+      printf '%s\n' "$(style_text "$DIM" "$file_summary")"
+
+      if prompt_yes_no "Stage this file?" "N"; then
+        selected+=("$file")
+      fi
+    done
+  fi
+
+  if [[ "${#selected[@]}" -gt 0 ]]; then
+    git -C "$repo" add -- "${selected[@]}"
+    note
+    note "$(style_text "$GREEN" "Staged selected files.")"
+  fi
+
+  if git -C "$repo" diff --cached --quiet; then
+    die "Nothing is staged for commit"
+  fi
+
+  print_heading "Staged changes"
+  git -C "$repo" diff --cached --name-status | sed "s/^/${DIM}/; s/\$/${RESET}/"
+  git -C "$repo" diff --cached --stat | sed "s/^/${DIM}/; s/\$/${RESET}/"
+
+  selected_summary="$(
+    truncate_text "$(git -C "$repo" diff --cached --binary --no-color)" "$OPENAI_MAX_INPUT_CHARS"
+  )"
+  bullets="$(
+    openai_complete \
+      "You summarize staged git changes for commit preparation. Return at most five concise markdown bullets." \
+      "Summarize the staged git changes as at most five bullet points.\n\nRepository: ${repo}\n\nDiff:\n${selected_summary}"
+  )"
+  message="$(
+    openai_complete \
+      "You write concise git commit subjects. Return exactly one line, no quotes, no trailing punctuation, and no markdown." \
+      "Return a concise, one-line git commit message for these staged changes.\n\nRepository: ${repo}\n\nDiff:\n${selected_summary}\n\nSummary:\n${bullets}"
+  )"
+  message="$(sanitize_one_line "$message")"
+
+  print_heading "AI summary"
+  printf '%s\n' "$(style_text "$DIM" "$bullets")"
+
+  message="$(prompt_commit_message "$message")"
+  [[ -n "$message" ]] || die "Commit message cannot be empty"
+
+  git -C "$repo" commit -m "$message" >/dev/null
+  commit_hash="$(git -C "$repo" rev-parse --short HEAD)"
+
+  upstream="$(upstream_name "$repo")"
+  push_done='no'
+  if [[ -n "$upstream" ]]; then
+    if prompt_yes_no "Push to ${upstream}?" "N"; then
+      git -C "$repo" push "$(default_upstream_remote "$upstream")" "HEAD:$(default_upstream_branch "$upstream")"
+      push_done='yes'
+    fi
+  else
+    note "$(style_text "$YELLOW" "No upstream configured. Skipping push prompt.")"
+  fi
+
+  print_heading "Commit complete."
+  print_field "repo:" "$repo" "$DIM"
+  print_field "commit:" "$commit_hash" "$GREEN"
+  print_field "message:" "$message" "$CYAN"
+  print_field "pushed:" "$push_done" "$([ "$push_done" = 'yes' ] && printf '%s' "$GREEN" || printf '%s' "$YELLOW")"
+}
+
+run_squash_flow() {
+  local repo="$1"
+  local upstream counts behind ahead commits message base commit_hash push_done summary_input
+
+  if [[ -n "$(status_lines "$repo")" ]]; then
+    die "--squash requires a clean working tree"
+  fi
+
+  upstream="$(upstream_name "$repo")"
+  [[ -n "$upstream" ]] || die "--squash requires an upstream branch"
+
+  counts="$(upstream_ahead_behind "$repo" "$upstream")"
+  read -r behind ahead <<< "$counts"
+
+  [[ "$behind" -eq 0 ]] || die "--squash requires the branch to be up to date with ${upstream}"
+  [[ "$ahead" -gt 0 ]] || die "There are no unpushed commits to squash"
+
+  commits="$(unpushed_commit_log "$repo" "$upstream")"
+  print_heading "Unpushed commits"
+  printf '%s\n' "$(style_text "$DIM" "$commits")"
+
+  summary_input="$(
+    truncate_text "$(printf 'Commits:\n%s\n\nDiffstat:\n%s\n' "$commits" "$(git -C "$repo" diff --stat "${upstream}..HEAD")")" "$OPENAI_MAX_INPUT_CHARS"
+  )"
+  message="$(
+    openai_complete \
+      "You write concise git commit subjects. Return exactly one line, no quotes, and no markdown." \
+      "Return a concise, one-line git commit message that summarizes these unpushed commits.\n\nRepository: ${repo}\nUpstream: ${upstream}\n\n${summary_input}"
+  )"
+  message="$(sanitize_one_line "$message")"
+  message="$(prompt_commit_message "$message")"
+  [[ -n "$message" ]] || die "Commit message cannot be empty"
+
+  if ! prompt_yes_no "Squash ${ahead} unpushed commit(s) into one commit?" "N"; then
+    note "$(style_text "$YELLOW" "Aborted. No changes were made.")"
+    return 0
+  fi
+
+  base="$(git -C "$repo" merge-base HEAD "$upstream")"
+  [[ -n "$base" ]] || die "Could not determine merge base for squash"
+
+  git -C "$repo" reset --soft "$base"
+  git -C "$repo" commit -m "$message" >/dev/null
+  commit_hash="$(git -C "$repo" rev-parse --short HEAD)"
+
+  push_done='no'
+  if prompt_yes_no "Push to ${upstream}?" "N"; then
+    git -C "$repo" push "$(default_upstream_remote "$upstream")" "HEAD:$(default_upstream_branch "$upstream")"
+    push_done='yes'
+  fi
+
+  print_heading "Squash complete."
+  print_field "repo:" "$repo" "$DIM"
+  print_field "commit:" "$commit_hash" "$GREEN"
+  print_field "message:" "$message" "$CYAN"
+  print_field "pushed:" "$push_done" "$([ "$push_done" = 'yes' ] && printf '%s' "$GREEN" || printf '%s' "$YELLOW")"
+}
+
+resolve_single_repo_target() {
+  local target="$1"
+  local repos_raw=""
+  local -a repos=()
+  local repo
+
+  if path_is_repo_context "$target"; then
+    repo="$(canonical_dir "$(repo_root_for_path "$target")")"
+    repo_is_bare "$repo" && die "Bare repositories are not supported"
+    printf '%s\n' "$repo"
+    return 0
+  fi
+
+  repos_raw="$(collect_first_level_repo_roots "$target")"
+  if [[ -n "$repos_raw" ]]; then
+    while IFS= read -r repo; do
+      [[ -n "$repo" ]] || continue
+      repos+=("$repo")
+    done <<< "$repos_raw"
+  fi
+
+  if [[ "${#repos[@]}" -eq 1 ]]; then
+    printf '%s\n' "${repos[0]}"
+    return 0
+  fi
+
+  if [[ "${#repos[@]}" -eq 0 ]]; then
+    die "Target does not resolve to a git repository"
+  fi
+
+  die "Target resolves to multiple repositories; pass a single repo path instead"
+}
+
+run_status_mode() {
+  local target="$1"
+  local output_mode="${2:-full}"
+  local repos_raw=""
+  local -a repos=()
+  local repo
+
+  if path_is_repo_context "$target"; then
+    repo="$(canonical_dir "$(repo_root_for_path "$target")")"
+    repo_is_bare "$repo" && die "Bare repositories are not supported"
+    if [[ "$output_mode" == 'list' ]]; then
+      print_list_repo_status "$repo"
+    else
+      print_detailed_repo_status "$repo"
+    fi
+    return 0
+  fi
+
+  repos_raw="$(collect_first_level_repo_roots "$target")"
+  if [[ -n "$repos_raw" ]]; then
+    while IFS= read -r repo; do
+      [[ -n "$repo" ]] || continue
+      repos+=("$repo")
+    done <<< "$repos_raw"
+  fi
+
+  if [[ "${#repos[@]}" -eq 0 ]]; then
+    note "$(style_text "$YELLOW" "No git repositories found under ${target}")"
+    return 0
+  fi
+
+  for repo in "${repos[@]}"; do
+    if [[ "$output_mode" == 'list' ]]; then
+      print_list_repo_status "$repo"
+    else
+      print_compact_repo_status "$repo"
+      printf '\n'
+    fi
+  done
+}
+
+main() {
+  local mode='status'
+  local target='.'
+  local path_seen='no'
+  local repo=''
+
+  init_formatting
+  require_commands git
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --list)
+        [[ "$mode" == 'status' ]] || die "Only one mode flag may be used at a time"
+        mode='list'
+        ;;
+      --commit)
+        [[ "$mode" == 'status' ]] || die "Only one mode flag may be used at a time"
+        mode='commit'
+        ;;
+      --squash)
+        [[ "$mode" == 'status' ]] || die "Only one mode flag may be used at a time"
+        mode='squash'
+        ;;
+      --help|-h)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          [[ "$path_seen" == 'no' ]] || die "Only one path may be provided"
+          target="$1"
+          path_seen='yes'
+          shift
+        done
+        break
+        ;;
+      -*)
+        die "Unknown flag: $1"
+        ;;
+      *)
+        [[ "$path_seen" == 'no' ]] || die "Only one path may be provided"
+        target="$1"
+        path_seen='yes'
+        ;;
+    esac
+    shift
+  done
+
+  [[ -d "$target" ]] || die "Target path is not a directory: $target"
+
+  case "$mode" in
+    status)
+      run_status_mode "$target"
+      ;;
+    list)
+      run_status_mode "$target" 'list'
+      ;;
+    commit)
+      repo="$(resolve_single_repo_target "$target")"
+      run_commit_flow "$repo"
+      ;;
+    squash)
+      repo="$(resolve_single_repo_target "$target")"
+      run_squash_flow "$repo"
+      ;;
+    *)
+      die "Unsupported mode: $mode"
+      ;;
+  esac
+}
+
+main "$@"
