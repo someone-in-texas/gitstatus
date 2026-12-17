@@ -1,119 +1,106 @@
 # gitstatus
 
-`gitstatus` is a standalone Bash script for checking repository health across a workspace and for driving two interactive workflows:
+`gitstatus` is a standalone Bash script for checking Git repositories and reviewing changes before a commit or squash.
 
-- `gitstatus [path]` reports git state for a single repo or all first-level repos under a directory.
-- `gitstatus --list [path]` prints a compact one-line-per-repo summary.
-- `gitstatus --commit [path]` reviews unstaged files with OpenAI summaries, stages selected files, suggests a commit message, commits, and optionally pushes.
-- `gitstatus --squash [path]` summarizes unpushed commits, squashes them into one commit, and optionally pushes.
-
-The script is self-contained and does not rely on its install location. You can symlink or copy it anywhere on your `PATH`.
-
-## Requirements
-
-- `bash` 3.2+
-- `git`
-- `curl` and `jq` for `--commit` and `--squash`
-- `OPENAI_API_KEY` for `--commit` and `--squash`
+```bash
+gitstatus                         # Detailed status of this repo, or a workspace scan
+gitstatus --list ~/Workspace      # One line per repository
+gitstatus --commit .              # Review files, stage, commit and optionally push
+gitstatus --squash .              # Combine unpushed commits and optionally push
+gitstatus --models                # List local model choices
+gitstatus --commit --pick-model . # Choose a model for this run
+```
 
 ## Install
+
+Copy or symlink the executable anywhere on your `PATH`. It has no runtime dependency on the other files in this repository.
 
 ```bash
 chmod +x ./gitstatus
 ln -sf "$(pwd)/gitstatus" /usr/local/bin/gitstatus
 ```
 
-Any location on `PATH` works because the script does not use relative runtime paths.
+- Status and `--list` need Bash 3.2+ and Git.
+- `--commit` and `--squash` also need `curl`, `jq` and `OPENAI_API_KEY`.
+- `--models` and standalone `--pick-model` work offline without an API key. They use `jq` to read optional Codex metadata. You can use `gitstatus` without installing Codex.
 
-## Usage
+## Choose a repository
 
-```bash
-gitstatus
-gitstatus .
-gitstatus --list
-gitstatus ~/Workspace/ai/openmd
-gitstatus --commit .
-gitstatus --squash ~/Workspace/ai/openmd
-```
+The path defaults to `.`. A repository root or ordinary subdirectory selects the nearest repository. Detailed status includes the branch, upstream, staged, unstaged, untracked and conflicted files, unpushed commits and diffstats. Sync counts use the local upstream reference. Run `git fetch` first if you need to refresh it.
 
-## Output behavior
+If the path is outside a repository or the enclosing repository ignores it, `gitstatus` scans **immediate child directories** for repository roots and linked worktrees. It skips bare repositories and does not recurse. Use `--list` for one line per repo.
 
-- If the target path is inside a git repo, `gitstatus` reports detailed state for that repo.
-- If the target path is not a repo, `gitstatus` scans first-level directories and prints compact summaries for directories that are repo roots.
-- `--list` renders the same scan in a denser one-line format.
-- Sync state is computed against the current local upstream reference. If you need the latest remote status, run `git fetch` first.
-- Output is colorized by default when writing to a terminal.
-
-Detailed repo mode lists:
-
-- upstream sync state
-- staged, unstaged, untracked, and conflicted file counts
-- outstanding file lists
-- unpushed commits
-- staged and unstaged diffstat sections when present
-
-## OpenAI configuration
-
-`--commit` and `--squash` use the Responses API with a single model alias defined in one place in the script:
-
-- `DEFAULT_OPENAI_MODEL="gpt-5.4-mini"`
-
-Maintainers can change that constant without touching the rest of the integration. Optional overrides:
+For example, suppose `parent/.gitignore` contains `/projects/` and `projects/` holds two independent clones named `api` and `web`.
 
 ```bash
-export OPENAI_API_KEY=...
-export GITSTATUS_OPENAI_MODEL=gpt-5.4-mini
-export GITSTATUS_OPENAI_API_BASE=https://api.openai.com/v1
-export GITSTATUS_OPENAI_TIMEOUT_SECONDS=90
-export GITSTATUS_OPENAI_MAX_INPUT_CHARS=18000
-export GITSTATUS_COLOR=auto
+gitstatus parent                    # Details for parent
+gitstatus --list parent/projects    # One line each for api and web
+gitstatus parent/projects/web/src   # Details for web
+gitstatus --commit parent/projects/api
 ```
 
-Color control:
+You can also run `gitstatus` from inside `projects/`. Both `--commit` and `--squash` accept a workspace only when it contains exactly one immediate repo. With zero or multiple repos they stop before making an API request or changing Git state. A gitignored workspace never falls back to the parent repo.
 
-- `GITSTATUS_COLOR=auto` enables ANSI styling only on terminals.
-- `GITSTATUS_COLOR=always` forces ANSI styling.
-- `GITSTATUS_COLOR=never` or `NO_COLOR=1` disables ANSI styling.
-- `GITSTATUS_COLOR=always` takes precedence over `NO_COLOR`.
+## Choose a model
 
-## Commit flow
+The default is [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) (`gpt-6.2-sol`), defined by `DEFAULT_OPENAI_MODEL` in the script. The picker is opt-in. Existing commit and squash commands keep their usual prompts.
 
-`gitstatus --commit [path]`
+```bash
+gitstatus --models                          # Also available as --list-models
+gitstatus --pick-model                      # Print the chosen ID to stdout
+gitstatus --commit --pick-model .
+gitstatus --squash --model gpt-6-luna .
+gitstatus --commit -m gpt-6.1-terra .
+```
 
-1. Finds unstaged tracked files plus untracked files.
-2. Summarizes each file diff with OpenAI and prompts whether to stage it.
-3. Stages all accepted files.
-4. Summarizes the full staged diff in up to five bullets.
-5. Suggests a one-line commit message.
-6. Commits the staged changes.
-7. Prompts to push to the configured upstream branch, when one exists.
+- `--model ID`, `--model=ID` or `-m ID` uses the specified ID for this run. Custom IDs work even if absent from the list.
+- `--pick-model` accepts a number or a model ID. Enter keeps the current model. Type `q` or send EOF to cancel. The menu goes to stderr, so a standalone selection can be captured in a shell variable.
+- Without a selection, `GITSTATUS_OPENAI_MODEL` overrides the default. Every request in the same run uses the same model. No choice is saved to disk.
 
-Notes:
+You can reuse a selection for the rest of your shell session.
 
-- Existing staged changes are preserved and included in the final commit.
-- If nothing is staged after review, the command exits without committing.
+```bash
+model="$(gitstatus --pick-model)" && export GITSTATUS_OPENAI_MODEL="$model"
+```
 
-## Squash flow
+### Where the list comes from
 
-`gitstatus --squash [path]`
+The picker reads [Codex's local model cache](https://github.com/openai/codex/blob/main/codex-rs/models-manager/src/manager.rs) at `$CODEX_HOME/models_cache.json`, normally `~/.codex/models_cache.json`. Set `GITSTATUS_CODEX_MODELS_FILE` to use a specific cache or compatible JSON file. The menu uses the entries in `models`, orders them by priority, removes duplicate IDs and skips hidden or API-ineligible entries.
 
-1. Requires a clean working tree and an upstream branch.
-2. Lists unpushed commits with timestamps and subjects.
-3. Uses OpenAI to suggest a single commit message.
-4. Prompts for confirmation before rewriting the local unpushed commits into one commit.
-5. Optionally pushes the new squashed commit to the upstream branch.
+If the file is missing, unreadable, malformed or has no usable entries, or if `jq` is unavailable, the menu offers the built-in default and any environment override. You can still type a model ID. Listing and picking never refresh the cache, read Codex credentials or contact a service. Cached entries may be stale and do not guarantee access with your API key.
+
+## Commit and squash
+
+### `gitstatus --commit [path]`
+
+1. Sends each unstaged tracked file's diff and each untracked file's content to the configured Responses API for a short summary, **before** asking whether to stage it.
+2. Stages only the files you accept. Previously staged changes are included. If nothing is staged, the command stops.
+3. Sends the staged diff for a summary and a suggested one-line commit message.
+4. Lets you accept or edit the message, creates the commit and offers to push if there is an upstream.
+
+### `gitstatus --squash [path]`
+
+1. Requires a clean working tree and a branch ahead of its upstream with no commits behind it. If the unpushed commits cancel each other out, the command stops before sending a request.
+2. Shows the unpushed commits and sends their log and diffstat to the configured Responses API for a suggested message.
+3. Lets you edit the message and asks for confirmation before replacing the local unpushed commits with one commit.
+4. Rechecks the branch, upstream and working tree before rewriting history. If a hook rejects the new commit, the script restores the original branch tip provided nothing else has moved it.
+5. Offers to push the new commit to the upstream branch.
+
+Both workflows include the repository path in prompts. Check the files and endpoint before starting. Status and `--list` do not send repository data.
+
+## Configuration
+
+| Variable | Effect |
+| --- | --- |
+| `OPENAI_API_KEY` | API key for commit and squash requests |
+| `GITSTATUS_OPENAI_MODEL` | Model ID for runs without an explicit selection |
+| `GITSTATUS_CODEX_MODELS_FILE` | Path to optional Codex model metadata |
+| `GITSTATUS_OPENAI_API_BASE` | API base, defaults to `https://api.openai.com/v1`. The script appends `/responses` |
+| `GITSTATUS_OPENAI_TIMEOUT_SECONDS` | Request timeout, defaults to 90 seconds |
+| `GITSTATUS_OPENAI_MAX_INPUT_CHARS` | Limit on each diff or squash summary input, defaults to 18,000 characters |
+| `GITSTATUS_COLOR` | `auto` for terminals, `always` to force ANSI styling, or `never` to disable it |
+| `NO_COLOR` | Any nonempty value disables color unless `GITSTATUS_COLOR=always` |
 
 ## Checks
 
-Run the local check script:
-
-```bash
-./scripts/check.sh
-```
-
-It runs:
-
-- `bash -n` syntax checks
-- smoke tests that create temporary git repos and exercise `status`, `--list`, `--commit`, and `--squash`
-
-The smoke tests use a local mock OpenAI server and do not call the real API.
+Run `./scripts/check.sh` with Bash, Git, Python 3, `curl` and `jq`. It checks shell syntax and runs smoke tests with temporary repositories, worktrees, model caches and a loopback mock Responses server. Tests verify the model sent on each request and leave the live OpenAI API untouched.

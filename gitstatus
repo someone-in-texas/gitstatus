@@ -3,7 +3,7 @@
 set -euo pipefail
 
 PROGRAM_NAME="$(basename "$0")"
-DEFAULT_OPENAI_MODEL="gpt-5.4-mini"
+DEFAULT_OPENAI_MODEL="gpt-6.2-sol"
 OPENAI_MODEL="${GITSTATUS_OPENAI_MODEL:-$DEFAULT_OPENAI_MODEL}"
 OPENAI_API_BASE="${GITSTATUS_OPENAI_API_BASE:-https://api.openai.com/v1}"
 OPENAI_RESPONSES_URL="${OPENAI_API_BASE%/}/responses"
@@ -68,22 +68,29 @@ usage() {
   printf '%s\n' "$(section_heading "Usage")"
   printf '  %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")"
   printf '  %s %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--list")"
-  printf '  %s %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--commit")"
-  printf '  %s %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--squash")"
+  printf '  %s %s [--model ID | --pick-model] [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--commit")"
+  printf '  %s %s [--model ID | --pick-model] [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--squash")"
+  printf '  %s %s\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--models | --pick-model")"
   printf '  %s %s\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--help")"
   printf '\n'
   printf '%s\n' "$(section_heading "Behavior")"
   printf '  %s\n' "If path is a git repository (default: .), show detailed status for that repo."
-  printf '  %s\n' "If path is not a git repository, inspect first-level directories and report any repo summaries."
+  printf '  %s\n' "Outside a repo or in a gitignored directory, scan immediate child repositories."
   printf '  %s\n' "--list prints one compact line per repository."
   printf '  %s\n' "--commit and --squash require a single target repository."
+  printf '\n'
+  printf '%s\n' "$(section_heading "Models")"
+  printf '  %-30s %s\n' "--models, --list-models" "List choices from the local Codex cache if available"
+  printf '  %-30s %s\n' "--model ID, -m ID" "Use an exact model ID for this run, overriding the environment"
+  printf '  %-30s %s\n' "--pick-model" "Choose once for this run, or print the chosen ID when used alone"
   printf '\n'
   printf '%s\n' "$(section_heading "Environment")"
   printf '  %-30s %s\n' "OPENAI_API_KEY" "Required for --commit and --squash"
   printf '  %-30s %s\n' "GITSTATUS_OPENAI_MODEL" "Override model (default: ${DEFAULT_OPENAI_MODEL})"
+  printf '  %-30s %s\n' "GITSTATUS_CODEX_MODELS_FILE" "Override \$CODEX_HOME/models_cache.json (default home: ~/.codex)"
   printf '  %-30s %s\n' "GITSTATUS_OPENAI_API_BASE" "Override API base (default: ${OPENAI_API_BASE})"
-  printf '  %-30s %s\n' "GITSTATUS_OPENAI_TIMEOUT_SECONDS" ""
-  printf '  %-30s %s\n' "GITSTATUS_OPENAI_MAX_INPUT_CHARS" ""
+  printf '  %-30s %s\n' "GITSTATUS_OPENAI_TIMEOUT_SECONDS" "Request timeout in seconds (default: 90)"
+  printf '  %-30s %s\n' "GITSTATUS_OPENAI_MAX_INPUT_CHARS" "Limit diff input per request (default: 18000)"
   printf '  %-30s %s\n' "GITSTATUS_COLOR" "auto, always, or never"
   printf '  %-30s %s\n' "NO_COLOR" "Disable ANSI styling unless GITSTATUS_COLOR=always"
 }
@@ -106,7 +113,7 @@ trim() {
 }
 
 sanitize_one_line() {
-  printf '%s' "$1" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'
+  printf '%s' "$1" | tr '\n' ' ' | awk '{$1=$1; print}'
 }
 
 require_commands() {
@@ -118,43 +125,21 @@ require_commands() {
 
 canonical_dir() {
   (
-    cd "$1" >/dev/null 2>&1
-    /bin/pwd -P
-  ) || return 1
-}
-
-repo_root_for_path() {
-  git -C "$1" rev-parse --show-toplevel 2>/dev/null || return 1
-}
-
-path_is_repo_context() {
-  git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1
-}
-
-path_is_repo_root() {
-  local input_dir repo_root
-
-  input_dir="$(canonical_dir "$1")" || return 1
-  repo_root="$(repo_root_for_path "$1")" || return 1
-  repo_root="$(canonical_dir "$repo_root")" || return 1
-  [[ "$input_dir" == "$repo_root" ]]
-}
-
-repo_is_bare() {
-  [[ "$(git -C "$1" rev-parse --is-bare-repository 2>/dev/null || printf 'false')" == 'true' ]]
+    CDPATH='' cd -P -- "$1" >/dev/null 2>&1 || return 1
+    printf '%s\0' "$PWD"
+  )
 }
 
 collect_first_level_repo_roots() {
   local base_dir="$1"
-  local child repo_root child_abs repo_abs
+  local child
 
   while IFS= read -r -d '' child; do
-    repo_root="$(repo_root_for_path "$child")" || continue
-    child_abs="$(canonical_dir "$child")" || continue
-    repo_abs="$(canonical_dir "$repo_root")" || continue
-    [[ "$child_abs" == "$repo_abs" ]] || continue
-    repo_is_bare "$repo_abs" && continue
-    printf '%s\n' "$repo_abs"
+    # Both ordinary clones (.git directory) and linked worktrees (.git file).
+    [[ -e "$child/.git" ]] || continue
+    # Only a worktree root reports "true" with an empty prefix.
+    [[ "$(git -C "$child" rev-parse --is-inside-work-tree --show-prefix 2>/dev/null)" == 'true' ]] || continue
+    printf '%s\0' "$child"
   done < <(find "$base_dir" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
 }
 
@@ -172,7 +157,8 @@ print_heading() {
 }
 
 repo_name() {
-  basename "$1"
+  local name="${1##*/}"
+  printf '%s' "${name//$'\n'/\\n}"
 }
 
 branch_name() {
@@ -507,6 +493,79 @@ truncate_text() {
   fi
 }
 
+codex_model_rows() {
+  local codex_home="${CODEX_HOME:-${HOME:-}/.codex}"
+  local file="${GITSTATUS_CODEX_MODELS_FILE:-$codex_home/models_cache.json}"
+
+  [[ -f "$file" && -r "$file" ]] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+
+  # Only read picker fields. Keep the first eligible entry for each ID in
+  # Codex priority order and keep terminal controls out of the menu.
+  jq -r '
+    .models | arrays
+    | map(objects
+        | select((.visibility == "list" or .visibility == null)
+                 and (.supported_in_api == true or .supported_in_api == null))
+        | select(.slug | strings | test("^[A-Za-z0-9][A-Za-z0-9._:/-]*\\z")))
+    | sort_by(if (.priority | type) == "number" then .priority else 2147483648 end)
+    | .[] | .slug as $id
+    | [.display_name, .description]
+    | map(strings | select(length > 0 and ascii_downcase != ($id | ascii_downcase))
+          | gsub("[[:cntrl:]]"; " "))
+    | [$id, join(" - ")] | @tsv
+  ' 2>/dev/null < "$file" | awk -F '\t' '!seen[$1]++'
+}
+
+model_menu() {
+  local action="$1"
+  local rows id detail marker choice index
+  local -a ids=()
+
+  rows="$(codex_model_rows)" || rows=""
+  if [[ -z "$rows" ]]; then
+    rows="$DEFAULT_OPENAI_MODEL"
+    if [[ "$OPENAI_MODEL" != "$DEFAULT_OPENAI_MODEL" ]]; then
+      rows+=$'\n'"$OPENAI_MODEL"
+    fi
+  fi
+
+  while IFS=$'\t' read -r id detail; do
+    ids+=("$id")
+    marker=""
+    [[ "$id" != "$DEFAULT_OPENAI_MODEL" ]] || marker=" [default]"
+    [[ "$id" != "$OPENAI_MODEL" ]] || marker+=" [current]"
+    printf '%2d) %s%s%s\n' "${#ids[@]}" "$(style_text "$BOLD" "$id")" \
+      "$(style_text "$GREEN" "$marker")" "${detail:+  $detail}"
+  done <<< "$rows"
+
+  [[ "$action" == 'pick' ]] || return 0
+  while true; do
+    printf 'Choose a number or model ID, or q to cancel [%s]: ' "$OPENAI_MODEL"
+    read -r choice || die "Model selection cancelled"
+    case "$choice" in
+      '') return 0 ;;
+      q|Q) die "Model selection cancelled" ;;
+      *[!0-9]*)
+        if [[ "$choice" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$ ]]; then
+          OPENAI_MODEL="$choice"
+          return 0
+        fi
+        ;;
+      *)
+        # Never evaluate user input as a Bash arithmetic expression.
+        for index in "${!ids[@]}"; do
+          if [[ "$choice" == "$((index + 1))" ]]; then
+            OPENAI_MODEL="${ids[index]}"
+            return 0
+          fi
+        done
+        ;;
+    esac
+    warn "Enter a listed number or a model ID."
+  done
+}
+
 ensure_openai_config() {
   require_commands curl jq
   [[ -n "${OPENAI_API_KEY:-}" ]] || die "OPENAI_API_KEY must be set for this operation"
@@ -518,6 +577,8 @@ openai_complete() {
   local payload response output
 
   ensure_openai_config
+  # GPT-6 counts reasoning and visible text against the same output budget.
+  # Preserve the existing payload for other models and compatible endpoints.
   payload="$(
     jq -n \
       --arg model "$OPENAI_MODEL" \
@@ -525,7 +586,6 @@ openai_complete() {
       --arg user_prompt "$user_prompt" \
       '{
         model: $model,
-        max_output_tokens: 300,
         text: {
           format: {
             type: "text"
@@ -551,7 +611,11 @@ openai_complete() {
             ]
           }
         ]
-      }'
+      } + (if ($model | test("^gpt-6[.-]")) then
+             {max_output_tokens: 2048, reasoning: {effort: "low"}}
+           else
+             {max_output_tokens: 300}
+           end)'
   )"
 
   response="$(
@@ -568,17 +632,21 @@ openai_complete() {
 
   output="$(
     printf '%s' "$response" | jq -r '
-      .output_text //
-      ([.output[]? | select(.type == "message") | .content[]? | select(.type == "output_text") | .text] | join("\n"))
+      if .status == "incomplete" then
+        error("Incomplete response: " + (.incomplete_details.reason // "unknown reason"))
+      else
+        .output_text //
+        ([.output[]? | select(.type == "message") | .content[]? | select(.type == "output_text") | .text] | join("\n"))
+      end
     '
-  )"
+  )" || die "Could not read a complete OpenAI response"
 
   [[ -n "$output" && "$output" != "null" ]] || die "OpenAI response did not include text output"
   printf '%s' "$output"
 }
 
 tracked_file_exists() {
-  git -C "$1" ls-files --error-unmatch -- "$2" >/dev/null 2>&1
+  git -C "$1" --literal-pathspecs ls-files --error-unmatch -- "$2" >/dev/null 2>&1
 }
 
 relative_diff_for_file() {
@@ -587,9 +655,9 @@ relative_diff_for_file() {
   local diff=""
 
   if tracked_file_exists "$repo" "$file"; then
-    diff="$(git -C "$repo" diff --binary --no-color -- "$file" || true)"
+    diff="$(git -C "$repo" --literal-pathspecs diff --binary --no-color -- "$file" || true)"
     if [[ -z "$diff" ]]; then
-      diff="$(git -C "$repo" diff --summary -- "$file" || true)"
+      diff="$(git -C "$repo" --literal-pathspecs diff --summary -- "$file" || true)"
     fi
   else
     diff="$(git diff --no-index --binary --no-color -- /dev/null "$repo/$file" 2>/dev/null || true)"
@@ -604,32 +672,8 @@ relative_diff_for_file() {
 
 collect_commit_review_candidates() {
   local repo="$1"
-  local -a files=()
-  local line exists
-
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    files+=("$line")
-  done < <(git -C "$repo" diff --name-only)
-
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    exists=0
-    local item
-    if [[ "${#files[@]}" -gt 0 ]]; then
-      for item in "${files[@]}"; do
-        if [[ "$item" == "$line" ]]; then
-          exists=1
-          break
-        fi
-      done
-    fi
-    [[ "$exists" -eq 1 ]] || files+=("$line")
-  done < <(git -C "$repo" ls-files --others --exclude-standard)
-
-  if [[ "${#files[@]}" -gt 0 ]]; then
-    printf '%s\n' "${files[@]}"
-  fi
+  git -C "$repo" diff --name-only -z
+  git -C "$repo" ls-files --others --exclude-standard -z
 }
 
 print_staged_change_overview() {
@@ -672,18 +716,14 @@ prompt_commit_message() {
 
 run_commit_flow() {
   local repo="$1"
-  local candidates_raw="" upstream selected_summary bullets message diff_payload file_summary
+  local upstream selected_summary bullets message diff_payload file_summary
   local -a candidates=()
   local -a selected=()
   local file commit_hash push_done
 
-  candidates_raw="$(collect_commit_review_candidates "$repo")"
-  if [[ -n "$candidates_raw" ]]; then
-    while IFS= read -r file; do
-      [[ -n "$file" ]] || continue
-      candidates+=("$file")
-    done <<< "$candidates_raw"
-  fi
+  while IFS= read -r -d '' file; do
+    candidates+=("$file")
+  done < <(collect_commit_review_candidates "$repo")
 
   if [[ "${#candidates[@]}" -eq 0 ]]; then
     note "$(style_text "$YELLOW" "No unstaged or untracked files to review.")"
@@ -695,7 +735,7 @@ run_commit_flow() {
       file_summary="$(
         openai_complete \
           "You summarize git diffs for developers. Respond in at most three sentences, no bullets, and stay concrete." \
-          "Summarize the git diff for this file in at most three sentences.\n\nRepository: ${repo}\nFile: ${file}\n\nDiff:\n${diff_payload}"
+          "$(printf 'Summarize the git diff for this file in at most three sentences.\n\nRepository: %s\nFile: %s\n\nDiff:\n%s' "$repo" "$file" "$diff_payload")"
       )"
       printf '%s\n' "$(style_text "$DIM" "$file_summary")"
 
@@ -706,7 +746,7 @@ run_commit_flow() {
   fi
 
   if [[ "${#selected[@]}" -gt 0 ]]; then
-    git -C "$repo" add -- "${selected[@]}"
+    git -C "$repo" --literal-pathspecs add -- "${selected[@]}"
     note
     note "$(style_text "$GREEN" "Staged selected files.")"
   fi
@@ -725,12 +765,12 @@ run_commit_flow() {
   bullets="$(
     openai_complete \
       "You summarize staged git changes for commit preparation. Return at most five concise markdown bullets." \
-      "Summarize the staged git changes as at most five bullet points.\n\nRepository: ${repo}\n\nDiff:\n${selected_summary}"
+      "$(printf 'Summarize the staged git changes as at most five bullet points.\n\nRepository: %s\n\nDiff:\n%s' "$repo" "$selected_summary")"
   )"
   message="$(
     openai_complete \
       "You write concise git commit subjects. Return exactly one line, no quotes, no trailing punctuation, and no markdown." \
-      "Return a concise, one-line git commit message for these staged changes.\n\nRepository: ${repo}\n\nDiff:\n${selected_summary}\n\nSummary:\n${bullets}"
+      "$(printf 'Return a concise, one-line git commit message for these staged changes.\n\nRepository: %s\n\nDiff:\n%s\n\nSummary:\n%s' "$repo" "$selected_summary" "$bullets")"
   )"
   message="$(sanitize_one_line "$message")"
 
@@ -764,6 +804,7 @@ run_commit_flow() {
 run_squash_flow() {
   local repo="$1"
   local upstream counts behind ahead commits message base commit_hash push_done summary_input
+  local branch_ref original_head
 
   if [[ -n "$(status_lines "$repo")" ]]; then
     die "--squash requires a clean working tree"
@@ -772,23 +813,29 @@ run_squash_flow() {
   upstream="$(upstream_name "$repo")"
   [[ -n "$upstream" ]] || die "--squash requires an upstream branch"
 
-  counts="$(upstream_ahead_behind "$repo" "$upstream")"
+  branch_ref="$(git -C "$repo" symbolic-ref HEAD)"
+  original_head="$(git -C "$repo" rev-parse HEAD)"
+  base="$(git -C "$repo" rev-parse '@{upstream}')"
+  counts="$(upstream_ahead_behind "$repo" "$base")"
   read -r behind ahead <<< "$counts"
 
   [[ "$behind" -eq 0 ]] || die "--squash requires the branch to be up to date with ${upstream}"
   [[ "$ahead" -gt 0 ]] || die "There are no unpushed commits to squash"
+  if git -C "$repo" diff --quiet --ignore-submodules=none "$base" "$original_head" --; then
+    die "The unpushed commits have no net changes to squash"
+  fi
 
-  commits="$(unpushed_commit_log "$repo" "$upstream")"
+  commits="$(unpushed_commit_log "$repo" "$base")"
   print_heading "Unpushed commits"
   printf '%s\n' "$(style_text "$DIM" "$commits")"
 
   summary_input="$(
-    truncate_text "$(printf 'Commits:\n%s\n\nDiffstat:\n%s\n' "$commits" "$(git -C "$repo" diff --stat "${upstream}..HEAD")")" "$OPENAI_MAX_INPUT_CHARS"
+    truncate_text "$(printf 'Commits:\n%s\n\nDiffstat:\n%s\n' "$commits" "$(git -C "$repo" diff --stat "${base}..${original_head}")")" "$OPENAI_MAX_INPUT_CHARS"
   )"
   message="$(
     openai_complete \
       "You write concise git commit subjects. Return exactly one line, no quotes, and no markdown." \
-      "Return a concise, one-line git commit message that summarizes these unpushed commits.\n\nRepository: ${repo}\nUpstream: ${upstream}\n\n${summary_input}"
+      "$(printf 'Return a concise, one-line git commit message that summarizes these unpushed commits.\n\nRepository: %s\nUpstream: %s\n\n%s' "$repo" "$upstream" "$summary_input")"
   )"
   message="$(sanitize_one_line "$message")"
   message="$(prompt_commit_message "$message")"
@@ -799,11 +846,22 @@ run_squash_flow() {
     return 0
   fi
 
-  base="$(git -C "$repo" merge-base HEAD "$upstream")"
-  [[ -n "$base" ]] || die "Could not determine merge base for squash"
+  if [[ "$(git -C "$repo" symbolic-ref -q HEAD)" != "$branch_ref" ||
+        "$(git -C "$repo" rev-parse HEAD)" != "$original_head" ||
+        "$(git -C "$repo" rev-parse '@{upstream}')" != "$base" ||
+        -n "$(status_lines "$repo")" ]]; then
+    die "Repository changed during review. Run --squash again."
+  fi
 
   git -C "$repo" reset --soft "$base"
-  git -C "$repo" commit -m "$message" >/dev/null
+  if ! git -C "$repo" commit -m "$message" >/dev/null; then
+    # A rejecting hook can leave the branch at the upstream. Only restore
+    # the reviewed branch if nothing else has moved it since the reset.
+    if git -C "$repo" update-ref -m "gitstatus: undo failed squash" "$branch_ref" "$original_head" "$base"; then
+      die "Squash commit failed. Restored the original commits."
+    fi
+    die "Squash commit failed. Could not restore $branch_ref to $original_head."
+  fi
   commit_hash="$(git -C "$repo" rev-parse --short HEAD)"
 
   push_done='no'
@@ -819,76 +877,67 @@ run_squash_flow() {
   print_field "pushed:" "$push_done" "$([ "$push_done" = 'yes' ] && printf '%s' "$GREEN" || printf '%s' "$YELLOW")"
 }
 
-resolve_single_repo_target() {
-  local target="$1"
-  local repos_raw=""
+run_repo_mode() {
+  local mode="$1"
+  local model_option="$3"
+  local target repo root="" scan="no"
   local -a repos=()
-  local repo
 
-  if path_is_repo_context "$target"; then
-    repo="$(canonical_dir "$(repo_root_for_path "$target")")"
-    repo_is_bare "$repo" && die "Bare repositories are not supported"
-    printf '%s\n' "$repo"
-    return 0
+  IFS= read -r -d '' target < <(canonical_dir "$2") || die "Target path is not a directory: $2"
+  # Strip only Git's final newline, preserving newlines in the actual path.
+  if IFS= read -r -d '' root < <(git -C "$target" rev-parse --show-toplevel 2>/dev/null && printf '\0'); then
+    root="${root%$'\n'}"
+    # Git walks up through ignored directories. Don't let a workspace inside
+    # one of them silently select the enclosing repo for a commit or squash.
+    if [[ "$target" != "$root" ]]; then
+      if git -C "$target" check-ignore -q -- .; then
+        root=""
+      else
+        [[ "$?" -eq 1 ]] || die "Could not check ignore rules for $target"
+      fi
+    fi
   fi
 
-  repos_raw="$(collect_first_level_repo_roots "$target")"
-  if [[ -n "$repos_raw" ]]; then
-    while IFS= read -r repo; do
-      [[ -n "$repo" ]] || continue
+  if [[ -n "$root" ]]; then
+    repos+=("$root")
+  else
+    scan="yes"
+    while IFS= read -r -d '' repo; do
       repos+=("$repo")
-    done <<< "$repos_raw"
+    done < <(collect_first_level_repo_roots "$target")
   fi
 
-  if [[ "${#repos[@]}" -eq 1 ]]; then
-    printf '%s\n' "${repos[0]}"
-    return 0
+  if [[ "$mode" == 'commit' || "$mode" == 'squash' ]]; then
+    [[ "${#repos[@]}" -gt 0 ]] || die "Target does not resolve to a git repository"
+    [[ "${#repos[@]}" -eq 1 ]] || die "Target resolves to multiple repositories; pass a single repo path instead"
+    if [[ "$model_option" == 'pick' ]]; then
+      model_menu pick >&2
+    fi
+    if [[ "$mode" == 'commit' ]]; then
+      run_commit_flow "${repos[0]}"
+    else
+      run_squash_flow "${repos[0]}"
+    fi
+    return
   fi
 
   if [[ "${#repos[@]}" -eq 0 ]]; then
-    die "Target does not resolve to a git repository"
-  fi
-
-  die "Target resolves to multiple repositories; pass a single repo path instead"
-}
-
-run_status_mode() {
-  local target="$1"
-  local output_mode="${2:-full}"
-  local repos_raw=""
-  local -a repos=()
-  local repo
-
-  if path_is_repo_context "$target"; then
-    repo="$(canonical_dir "$(repo_root_for_path "$target")")"
-    repo_is_bare "$repo" && die "Bare repositories are not supported"
-    if [[ "$output_mode" == 'list' ]]; then
-      print_list_repo_status "$repo"
+    if [[ "$mode" == 'list' ]]; then
+      note "$(style_text "$YELLOW" "No git repositories found under ${target}")" >&2
     else
-      print_detailed_repo_status "$repo"
+      note "$(style_text "$YELLOW" "No git repositories found under ${target}")"
     fi
     return 0
   fi
 
-  repos_raw="$(collect_first_level_repo_roots "$target")"
-  if [[ -n "$repos_raw" ]]; then
-    while IFS= read -r repo; do
-      [[ -n "$repo" ]] || continue
-      repos+=("$repo")
-    done <<< "$repos_raw"
-  fi
-
-  if [[ "${#repos[@]}" -eq 0 ]]; then
-    note "$(style_text "$YELLOW" "No git repositories found under ${target}")"
-    return 0
-  fi
-
   for repo in "${repos[@]}"; do
-    if [[ "$output_mode" == 'list' ]]; then
+    if [[ "$mode" == 'list' ]]; then
       print_list_repo_status "$repo"
-    else
+    elif [[ "$scan" == 'yes' ]]; then
       print_compact_repo_status "$repo"
       printf '\n'
+    else
+      print_detailed_repo_status "$repo"
     fi
   done
 }
@@ -897,24 +946,31 @@ main() {
   local mode='status'
   local target='.'
   local path_seen='no'
-  local repo=''
+  local model_option=''
 
   init_formatting
-  require_commands git
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --list)
+      --list|--commit|--squash|--models|--list-models)
         [[ "$mode" == 'status' ]] || die "Only one mode flag may be used at a time"
-        mode='list'
+        mode="${1#--}"
+        [[ "$mode" != 'list-models' ]] || mode='models'
         ;;
-      --commit)
-        [[ "$mode" == 'status' ]] || die "Only one mode flag may be used at a time"
-        mode='commit'
+      --model|-m|--model=*)
+        [[ -z "$model_option" ]] || die "Use only one of --model or --pick-model"
+        model_option='explicit'
+        if [[ "$1" == --model=* ]]; then
+          OPENAI_MODEL="${1#*=}"
+        else
+          shift
+          OPENAI_MODEL="${1:-}"
+        fi
+        [[ -n "$OPENAI_MODEL" && "$OPENAI_MODEL" != -* && "$OPENAI_MODEL" != *[[:space:]]* ]] || die "--model requires a model ID"
         ;;
-      --squash)
-        [[ "$mode" == 'status' ]] || die "Only one mode flag may be used at a time"
-        mode='squash'
+      --pick-model)
+        [[ -z "$model_option" ]] || die "Use only one of --model or --pick-model"
+        model_option='pick'
         ;;
       --help|-h)
         usage
@@ -942,27 +998,22 @@ main() {
     shift
   done
 
-  [[ -d "$target" ]] || die "Target path is not a directory: $target"
+  if [[ "$mode" == 'models' ]]; then
+    [[ -z "$model_option" && "$path_seen" == 'no' ]] || die "Use --models on its own"
+    model_menu list
+    return
+  fi
+  if [[ "$mode" == 'status' && "$model_option" == 'pick' && "$path_seen" == 'no' ]]; then
+    model_menu pick >&2
+    printf '%s\n' "$OPENAI_MODEL"
+    return
+  fi
+  if [[ -n "$model_option" && "$mode" != 'commit' && "$mode" != 'squash' ]]; then
+    die "Model options require --commit or --squash, or use --pick-model on its own"
+  fi
 
-  case "$mode" in
-    status)
-      run_status_mode "$target"
-      ;;
-    list)
-      run_status_mode "$target" 'list'
-      ;;
-    commit)
-      repo="$(resolve_single_repo_target "$target")"
-      run_commit_flow "$repo"
-      ;;
-    squash)
-      repo="$(resolve_single_repo_target "$target")"
-      run_squash_flow "$repo"
-      ;;
-    *)
-      die "Unsupported mode: $mode"
-      ;;
-  esac
+  require_commands git
+  run_repo_mode "$mode" "$target" "$model_option"
 }
 
 main "$@"

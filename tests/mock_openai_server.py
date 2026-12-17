@@ -29,9 +29,15 @@ def choose_output(prompt_text):
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
+        if self.path != "/v1/responses":
+            self.send_error(404)
+            return
         length = int(self.headers.get("content-length", "0"))
         body = self.rfile.read(length)
         payload = json.loads(body.decode("utf-8"))
+        if self.server.request_log:
+            with open(self.server.request_log, "a", encoding="utf-8") as log:
+                print(json.dumps(payload), file=log)
         output_text = choose_output(extract_texts(payload))
         response = {
             "id": "resp_mock",
@@ -52,6 +58,9 @@ class Handler(BaseHTTPRequestHandler):
                 }
             ],
         }
+        if payload.get("model") == "mock-incomplete":
+            response["status"] = "incomplete"
+            response["incomplete_details"] = {"reason": "max_output_tokens"}
         encoded = json.dumps(response).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -66,6 +75,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     port = int(sys.argv[1])
     server = HTTPServer(("127.0.0.1", port), Handler)
+    server.request_log = sys.argv[2] if len(sys.argv) > 2 else None
+    print(server.server_port, flush=True)
     server.serve_forever()
 
 

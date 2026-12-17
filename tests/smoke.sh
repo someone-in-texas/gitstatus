@@ -9,7 +9,8 @@ ROOT_DIR="$(
 SCRIPT="${ROOT_DIR}/gitstatus"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gitstatus-smoke.XXXXXX")"
 MOCK_SERVER_PID=""
-MOCK_PORT=""
+REQUEST_LOG="${TMP_DIR}/requests.jsonl"
+DEFAULT_MODEL="$(sed -n 's/^DEFAULT_OPENAI_MODEL="\(.*\)"$/\1/p' "$SCRIPT")"
 
 cleanup() {
   if [[ -n "$MOCK_SERVER_PID" ]] && kill -0 "$MOCK_SERVER_PID" >/dev/null 2>&1; then
@@ -36,6 +37,26 @@ assert_contains() {
   [[ "$haystack" == *"$needle"* ]] || fail "Expected output to contain: $needle"
 }
 
+assert_excludes() {
+  [[ "$1" != *"$2"* ]] || fail "Unexpected output: $2"
+}
+
+assert_fails() {
+  local expected="$1" output
+  shift
+  if output="$("$@" 2>&1)"; then
+    fail "Expected failure: $*"
+  fi
+  assert_contains "$output" "$expected"
+}
+
+assert_requests() {
+  local count="$1" model="$2"
+  jq -es --argjson count "$count" --arg model "$model" \
+    'length == $count and all(.[]; .model == $model)' "$REQUEST_LOG" >/dev/null \
+    || fail "Expected $count requests using $model"
+}
+
 assert_has_ansi() {
   local haystack="$1"
   [[ "$haystack" == *$'\033['* ]] || fail "Expected ANSI formatting in output"
@@ -52,21 +73,22 @@ setup_git_identity() {
   git -C "$1" config user.email "smoke@example.com"
 }
 
-choose_port() {
-  python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-}
-
 start_mock_server() {
-  MOCK_PORT="$(choose_port)"
-  python3 "${ROOT_DIR}/tests/mock_openai_server.py" "$MOCK_PORT" &
+  local port_file="${TMP_DIR}/port" port tries=0
+  : > "$REQUEST_LOG"
+  python3 "${ROOT_DIR}/tests/mock_openai_server.py" 0 "$REQUEST_LOG" > "$port_file" &
   MOCK_SERVER_PID="$!"
-  sleep 1
+  until [[ -s "$port_file" ]]; do
+    tries=$((tries + 1))
+    if [[ "$tries" -ge 100 ]] || ! kill -0 "$MOCK_SERVER_PID"; then
+      fail "Mock server failed to start"
+    fi
+    sleep 0.05
+  done
+  read -r port < "$port_file"
+  export OPENAI_API_KEY="test-key"
+  export GITSTATUS_OPENAI_API_BASE="http://127.0.0.1:${port}/v1"
+  export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
 }
 
 create_remote_and_clone() {
@@ -74,7 +96,7 @@ create_remote_and_clone() {
   local remote_dir="${TMP_DIR}/${name}-remote.git"
   local work_dir="${TMP_DIR}/${name}"
 
-  git init --bare "$remote_dir" >/dev/null
+  git -c init.defaultBranch=main init --bare "$remote_dir" >/dev/null
   git clone "$remote_dir" "$work_dir" >/dev/null
   setup_git_identity "$work_dir"
   printf 'base\n' > "${work_dir}/README.md"
@@ -153,6 +175,13 @@ test_list_mode() {
   assert_equals "2" "$line_count"
   assert_contains "$clean_output" "synced-repo | main | synced origin/main | clean"
   assert_contains "$clean_output" "dirty-repo | main | synced origin/main | dirty s:0 u:1 ?:1 !:0"
+
+  local unusual="$scan_root/"$'line\nbreak\n'
+  git -c init.defaultBranch=main init -q "$unusual"
+  output="$("$SCRIPT" --list "$scan_root")"
+  assert_equals "3" "$(printf '%s\n' "$output" | awk 'END {print NR}')"
+  assert_contains "$output" 'line\nbreak\n | main'
+  assert_equals 'line\nbreak\n | main | no-upstream | clean' "$("$SCRIPT" --list "$unusual")"
 }
 
 test_commit_flow() {
@@ -162,14 +191,17 @@ test_commit_flow() {
   printf 'accepted change\n' >> "${repo}/README.md"
   printf 'skip me\n' > "${repo}/skip.txt"
 
+  : > "$REQUEST_LOG"
   output="$(
     printf 'y\nn\n\nn\n' | \
-      OPENAI_API_KEY="test-key" \
-      GITSTATUS_OPENAI_API_BASE="http://127.0.0.1:${MOCK_PORT}/v1" \
       GITSTATUS_COLOR=always \
       "$SCRIPT" --commit "$repo"
   )"
 
+  assert_requests 4 "$DEFAULT_MODEL"
+  jq -es 'all(.[]; .reasoning.effort == "low" and .max_output_tokens > 300
+           and (.input[1].content[0].text | contains("\n\nRepository: ")))' "$REQUEST_LOG" >/dev/null \
+    || fail "Unexpected GPT-6 request settings or prompt formatting"
   clean_output="$(strip_ansi "$output")"
   committed_message="$(git -C "$repo" log -1 --pretty=%s)"
   status_line="$(git -C "$repo" status --short)"
@@ -186,14 +218,17 @@ test_commit_flow_with_existing_staged_changes() {
   printf 'staged only\n' >> "${repo}/README.md"
   git -C "$repo" add README.md
 
+  : > "$REQUEST_LOG"
   output="$(
     printf '\nn\n' | \
-      OPENAI_API_KEY="test-key" \
-      GITSTATUS_OPENAI_API_BASE="http://127.0.0.1:${MOCK_PORT}/v1" \
+      GITSTATUS_OPENAI_MODEL="custom-model" \
       GITSTATUS_COLOR=always \
       "$SCRIPT" --commit "$repo"
   )"
 
+  assert_requests 2 "custom-model"
+  jq -es 'all(.[]; .max_output_tokens == 300 and (has("reasoning") | not))' "$REQUEST_LOG" >/dev/null \
+    || fail "Unexpected request settings for a custom model"
   clean_output="$(strip_ansi "$output")"
   committed_message="$(git -C "$repo" log -1 --pretty=%s)"
   status_line="$(git -C "$repo" status --short)"
@@ -205,7 +240,7 @@ test_commit_flow_with_existing_staged_changes() {
 }
 
 test_squash_flow() {
-  local repo output clean_output message ahead_count
+  local repo output clean_output message ahead_count head hook
 
   repo="$(create_remote_and_clone "squash-flow")"
   printf 'one\n' >> "${repo}/README.md"
@@ -213,14 +248,24 @@ test_squash_flow() {
   printf 'two\n' >> "${repo}/README.md"
   git -C "$repo" commit -am "Second local change" >/dev/null
 
+  head="$(git -C "$repo" rev-parse HEAD)"
+  hook="$repo/.git/hooks/pre-commit"
+  mkdir -p "$repo/.git/hooks"
+  printf '#!/bin/sh\nexit 1\n' > "$hook"
+  chmod +x "$hook"
+  assert_fails "Restored the original commits" "$SCRIPT" --squash "$repo" <<< $'\ny\nn'
+  assert_equals "$head" "$(git -C "$repo" rev-parse HEAD)"
+  assert_equals "" "$(git -C "$repo" status --short)"
+  rm "$hook"
+
+  : > "$REQUEST_LOG"
   output="$(
     printf '\ny\nn\n' | \
-      OPENAI_API_KEY="test-key" \
-      GITSTATUS_OPENAI_API_BASE="http://127.0.0.1:${MOCK_PORT}/v1" \
       GITSTATUS_COLOR=always \
       "$SCRIPT" --squash "$repo"
   )"
 
+  assert_requests 1 "$DEFAULT_MODEL"
   clean_output="$(strip_ansi "$output")"
   message="$(git -C "$repo" log -1 --pretty=%s)"
   ahead_count="$(git -C "$repo" rev-list --count '@{upstream}..HEAD')"
@@ -228,10 +273,172 @@ test_squash_flow() {
   assert_contains "$clean_output" "Squash complete."
   assert_equals "refactor: consolidate local commits" "$message"
   assert_equals "1" "$ahead_count"
+
+  git -C "$repo" revert --no-edit HEAD >/dev/null
+  head="$(git -C "$repo" rev-parse HEAD)"
+  : > "$REQUEST_LOG"
+  assert_fails "no net changes" "$SCRIPT" --squash "$repo" <<< $'\ny\nn'
+  assert_equals "$head" "$(git -C "$repo" rev-parse HEAD)"
+  assert_requests 0 ""
+}
+
+write_model_cache() {
+  cat > "$1" <<'JSON'
+{"models": [
+  {"slug":"mock-large","visibility":"list","priority":8,"supported_in_api":true,"display_name":"Large"},
+  {"slug":"hidden","visibility":"hide","priority":0},
+  {"slug":"not-api","supported_in_api":false,"visibility":"list"},
+  {"slug":"mock-fast","visibility":"list","priority":1,"description":"Fast\nand simple"},
+  {"slug":"mock-large","priority":9,"description":"duplicate"},
+  {"slug":"malformed\nmodel"}, {"slug":null}, {}, 4
+]}
+JSON
+}
+
+test_model_options() {
+  local cache="${CODEX_HOME}/models_cache.json" output menu="${TMP_DIR}/menu" bad
+  local standalone="${TMP_DIR}/standalone"
+  cp "$SCRIPT" "$standalone"
+  [[ "$DEFAULT_MODEL" == gpt-6.* ]] || fail "Expected a GPT-6.x default model"
+  : > "$REQUEST_LOG"
+
+  # The standalone copy works without an API key, a Codex installation or a cache.
+  output="$(OPENAI_API_KEY='' "$standalone" --models)"
+  assert_contains "$output" "$DEFAULT_MODEL [default] [current]"
+  assert_equals "$DEFAULT_MODEL" "$(printf '\n' | "$standalone" --pick-model 2>"$menu")"
+  assert_equals "local-model" "$(printf 'local-model\n' | "$standalone" --pick-model 2>"$menu")"
+  for bad in '{bad json' '{"models":[]}' '{"models":[{"slug":"none","visibility":"hide"}]}' '{"models":{}}'; do
+    printf '%s\n' "$bad" > "$cache"
+    output="$(GITSTATUS_OPENAI_MODEL=my-model "$standalone" --models)"
+    assert_contains "$output" "$DEFAULT_MODEL [default]"
+    assert_contains "$output" "my-model [current]"
+  done
+
+  write_model_cache "$cache"
+  mkdir "$TMP_DIR/no-jq"
+  ln -s "$(command -v bash)" "$TMP_DIR/no-jq/bash"
+  ln -s "$(command -v basename)" "$TMP_DIR/no-jq/basename"
+  output="$(PATH="$TMP_DIR/no-jq" "$standalone" --models)"
+  assert_contains "$output" "$DEFAULT_MODEL [default]"
+  assert_excludes "$output" "mock-fast"
+  output="$(OPENAI_API_KEY='' GITSTATUS_OPENAI_MODEL=mock-large "$standalone" --list-models)"
+  assert_equals " 1) mock-fast  Fast and simple
+ 2) mock-large [current]  Large" "$output"
+  output="$(printf '99\n2\n' | GITSTATUS_COLOR=always "$standalone" --pick-model 2>"$menu")"
+  assert_equals "mock-large" "$output"
+  assert_contains "$(cat "$menu")" "Enter a listed number"
+  assert_has_ansi "$(cat "$menu")"
+  output="$(printf '\n' | GITSTATUS_OPENAI_MODEL=my-model "$standalone" --pick-model 2>"$menu")"
+  assert_equals "my-model" "$output"
+  assert_fails "cancelled" "$standalone" --pick-model </dev/null
+  assert_fails "requires a model ID" "$standalone" --commit --model
+  assert_fails "requires a model ID" "$standalone" --model --squash
+  assert_fails "only one" "$standalone" --commit -m manual --pick-model
+  assert_fails "require --commit" "$standalone" --list --pick-model
+  assert_fails "on its own" "$standalone" --models .
+
+  mkdir -p "$HOME/.codex"
+  mv "$cache" "$HOME/.codex/models_cache.json"
+  assert_contains "$(CODEX_HOME='' "$standalone" --models)" "mock-fast"
+  assert_contains "$(GITSTATUS_CODEX_MODELS_FILE="$HOME/.codex/models_cache.json" "$standalone" --models)" "mock-fast"
+  assert_requests 0 ""
+}
+
+test_ignored_workspace() {
+  local parent workspace child linked output parent_head parent_index head
+  local odd_name=$'report\t1.md'
+  parent="$(create_remote_and_clone outer)"
+  workspace="$parent/my workspace"
+  child="$workspace/inner repo"
+  linked="$workspace/linked"
+  mkdir -p "$workspace/ordinary" "$parent/src" "$parent/empty"
+  printf '/my workspace/\n/empty/*\n' > "$parent/.gitignore"
+  git -C "$parent" add .gitignore
+  git -C "$parent" commit -m "Ignore local workspaces" >/dev/null
+  printf 'Leave staged in parent\n' >> "$parent/README.md"
+  git -C "$parent" add README.md
+  parent_head="$(git -C "$parent" rev-parse HEAD)"
+  parent_index="$(git -C "$parent" write-tree)"
+
+  : > "$REQUEST_LOG"
+  assert_contains "$("$SCRIPT" "$parent/src")" "Repository: outer"
+  assert_contains "$("$SCRIPT" "$parent/empty")" "No git repositories found"
+  assert_equals "" "$("$SCRIPT" --list "$workspace" 2>/dev/null)"
+  assert_fails "does not resolve" "$SCRIPT" --commit "$workspace" </dev/null
+  assert_fails "does not resolve" "$SCRIPT" --squash "$workspace" </dev/null
+
+  mv "$(create_remote_and_clone inner)" "$child"
+  mkdir "$child/src"
+  git -C "$child" worktree add -q -b feature "$linked"
+  git -c init.defaultBranch=main init -q --bare "$workspace/bare.git"
+  git -c init.defaultBranch=main init -q "$workspace/ordinary/deeper"
+  ln -s "$workspace" "$TMP_DIR/workspace-link"
+
+  output="$(cd "$workspace" && NO_COLOR=1 GITSTATUS_COLOR=auto "$SCRIPT" --list)"
+  assert_equals "2" "$(printf '%s\n' "$output" | awk 'END {print NR}')"
+  assert_contains "$output" "inner repo | main | synced origin/main | clean"
+  assert_contains "$output" "linked | feature | no-upstream | clean"
+  assert_excludes "$output" $'\033['
+  assert_excludes "$output" "outer"
+  output="$("$SCRIPT" "$TMP_DIR/workspace-link")"
+  assert_contains "$output" "inner repo"
+  assert_contains "$output" "linked"
+  assert_excludes "$output" "Repository: outer"
+  assert_contains "$("$SCRIPT" "$child/src")" "Repository: inner repo"
+  assert_contains "$("$SCRIPT" "$linked")" "Repository: linked"
+  assert_fails "multiple repositories" "$SCRIPT" --commit --pick-model "$workspace" </dev/null
+  assert_fails "multiple repositories" "$SCRIPT" --squash "$workspace" </dev/null
+  git -C "$child" worktree remove "$linked"
+
+  # One remaining child is the only permissible commit/squash target.
+  write_model_cache "$CODEX_HOME/models_cache.json"
+  head="$(git -C "$child" rev-parse HEAD)"
+  printf 'Keep the wildcard literal\n' > "$child/note*.txt"
+  printf 'Do not stage this file\n' > "$child/note2.txt"
+  printf 'Keep this tab\n' > "$child/$odd_name"
+  assert_fails "cancelled" "$SCRIPT" --pick-model --commit "$workspace" <<< q
+  assert_requests 0 ""
+  assert_equals "$head" "$(git -C "$child" rev-parse HEAD)"
+
+  output="$(printf '2\ny\nn\ny\n  fix:   include   selected files  \nn\n' | \
+    GITSTATUS_OPENAI_MODEL=env-model "$SCRIPT" --commit --pick-model "$workspace" 2>"$TMP_DIR/menu")"
+  assert_contains "$output" "Commit complete."
+  assert_requests 5 "mock-large"
+  assert_equals "fix: include selected files" "$(git -C "$child" log -1 --pretty=%s)"
+  assert_equals "?? note2.txt" "$(git -C "$child" status --short)"
+  assert_equals "Keep this tab" "$(git -C "$child" show "HEAD:$odd_name")"
+  jq -es '.[0].input[1].content[0].text | contains("Keep the wildcard literal")' "$REQUEST_LOG" >/dev/null \
+    || fail "Missing diff for a file containing a wildcard"
+
+  git -C "$child" add note2.txt
+  git -C "$child" commit -qm "Second change"
+  head="$(git -C "$child" rev-parse HEAD)"
+  : > "$REQUEST_LOG"
+  assert_fails "Incomplete response" "$SCRIPT" --squash --model=mock-incomplete "$workspace" </dev/null
+  assert_requests 1 "mock-incomplete"
+  assert_equals "$head" "$(git -C "$child" rev-parse HEAD)"
+  : > "$REQUEST_LOG"
+  output="$(printf '1\n\nn\n' | "$SCRIPT" --squash --pick-model "$workspace" 2>"$TMP_DIR/menu")"
+  assert_contains "$output" "Aborted."
+  assert_requests 1 "mock-fast"
+  assert_equals "$head" "$(git -C "$child" rev-parse HEAD)"
+
+  : > "$REQUEST_LOG"
+  output="$(printf '\ny\nn\n' | GITSTATUS_OPENAI_MODEL=env-model \
+    "$SCRIPT" --model custom/uncached --squash "$workspace")"
+  assert_contains "$output" "Squash complete."
+  assert_requests 1 "custom/uncached"
+  assert_equals "1" "$(git -C "$child" rev-list --count '@{upstream}..HEAD')"
+  assert_equals "$parent_head" "$(git -C "$parent" rev-parse HEAD)"
+  assert_equals "$parent_index" "$(git -C "$parent" write-tree)"
 }
 
 main() {
-  chmod +x "$SCRIPT"
+  export HOME="${TMP_DIR}/home" CODEX_HOME="${TMP_DIR}/codex home"
+  export GIT_CONFIG_GLOBAL=/dev/null GITSTATUS_COLOR=never
+  unset GITSTATUS_OPENAI_MODEL GITSTATUS_CODEX_MODELS_FILE
+  unset GITSTATUS_OPENAI_TIMEOUT_SECONDS GITSTATUS_OPENAI_MAX_INPUT_CHARS
+  mkdir -p "$HOME" "$CODEX_HOME"
   start_mock_server
   test_workspace_scan
   test_repo_detail
@@ -239,6 +446,8 @@ main() {
   test_commit_flow
   test_commit_flow_with_existing_staged_changes
   test_squash_flow
+  test_model_options
+  test_ignored_workspace
   printf 'Smoke tests passed.\n'
 }
 
