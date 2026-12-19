@@ -106,6 +106,13 @@ create_remote_and_clone() {
   printf '%s\n' "$work_dir"
 }
 
+move_scan_repo() {
+  local source="$1" target="$2"
+  mv "$source" "$target"
+  mv "$source-remote.git" "$target-remote.git"
+  git -C "$target" remote set-url origin "$target-remote.git"
+}
+
 test_workspace_scan() {
   local scan_root="${TMP_DIR}/scan"
   local synced_repo dirty_repo output clean_output
@@ -114,10 +121,8 @@ test_workspace_scan() {
   synced_repo="$(create_remote_and_clone "scan-synced")"
   dirty_repo="$(create_remote_and_clone "scan-dirty")"
 
-  mv "$synced_repo" "${scan_root}/synced-repo"
-  mv "${TMP_DIR}/scan-synced-remote.git" "${scan_root}/synced-repo-remote.git"
-  mv "$dirty_repo" "${scan_root}/dirty-repo"
-  mv "${TMP_DIR}/scan-dirty-remote.git" "${scan_root}/dirty-repo-remote.git"
+  move_scan_repo "$synced_repo" "$scan_root/synced-repo"
+  move_scan_repo "$dirty_repo" "$scan_root/dirty-repo"
 
   printf 'dirty\n' >> "${scan_root}/dirty-repo/README.md"
   printf 'new file\n' > "${scan_root}/dirty-repo/new.txt"
@@ -159,10 +164,8 @@ test_list_mode() {
   synced_repo="$(create_remote_and_clone "list-synced")"
   dirty_repo="$(create_remote_and_clone "list-dirty")"
 
-  mv "$synced_repo" "${scan_root}/synced-repo"
-  mv "${TMP_DIR}/list-synced-remote.git" "${scan_root}/synced-repo-remote.git"
-  mv "$dirty_repo" "${scan_root}/dirty-repo"
-  mv "${TMP_DIR}/list-dirty-remote.git" "${scan_root}/dirty-repo-remote.git"
+  move_scan_repo "$synced_repo" "$scan_root/synced-repo"
+  move_scan_repo "$dirty_repo" "$scan_root/dirty-repo"
 
   printf 'dirty\n' >> "${scan_root}/dirty-repo/README.md"
   printf 'new file\n' > "${scan_root}/dirty-repo/new.txt"
@@ -224,6 +227,124 @@ test_list_tracked_workspace() {
   assert_fails "Nothing is staged for commit" "$SCRIPT" --commit "$workspace" </dev/null
   assert_fails "requires an upstream branch" "$SCRIPT" --squash "$workspace" </dev/null
   assert_requests 0 ""
+}
+
+test_live_sync() {
+  local workspace="$TMP_DIR/remote scan" writer="$TMP_DIR/writer"
+  local repo remote base tip output log="$TMP_DIR/git-trace"
+  mkdir "$workspace"
+  repo="$workspace/reader"
+  remote="$repo-remote.git"
+  move_scan_repo "$(create_remote_and_clone live)" "$repo"
+  git -C "$repo" remote rename origin team
+  git -C "$repo" branch -m local-work
+  base="$(git -C "$repo" rev-parse HEAD)"
+  git clone -q "$remote" "$writer"
+  setup_git_identity "$writer"
+  printf 'from another clone\n' >> "$writer/README.md"
+  git -C "$writer" commit -qam "Remote change"
+  git -C "$writer" push -q origin main
+  tip="$(git -C "$writer" rev-parse HEAD)"
+
+  # The server has advanced. The cached upstream and working tree must stay put.
+  : > "$REQUEST_LOG"
+  assert_equals "reader | local-work | +0/-1 team/main | clean" "$("$SCRIPT" --list "$workspace")"
+  assert_contains "$("$SCRIPT" "$repo")" "ahead 0, behind 1 relative to team/main"
+  assert_contains "$("$SCRIPT" "$workspace")" "ahead 0, behind 1 relative to team/main"
+  assert_equals "$base" "$(git -C "$repo" rev-parse HEAD)"
+  assert_equals "$base" "$(git -C "$repo" rev-parse '@{upstream}')"
+  [[ ! -e "$repo/.git/FETCH_HEAD" ]] || fail "Status wrote FETCH_HEAD"
+  if git -C "$repo" cat-file -e "$tip" 2>/dev/null; then
+    fail "Status stored remote commits in the checked repo"
+  fi
+
+  output="$(GIT_TRACE="$log" "$SCRIPT" --offline --list "$workspace")"
+  assert_equals "reader | local-work | synced team/main | clean" "$output"
+  assert_contains "$(GIT_TRACE="$log" "$SCRIPT" --offline "$repo")" "synced with team/main"
+  assert_excludes "$(cat "$log")" "ls-remote"
+  assert_excludes "$(cat "$log")" "git fetch"
+
+  # The linked checkout has a remote that exists only in its own configuration.
+  local linked="$TMP_DIR/linked-reader"
+  git -C "$repo" worktree add -q -b preview "$linked"
+  git -C "$repo" config extensions.worktreeConfig true
+  git -C "$linked" config --worktree remote.preview.url "$remote"
+  git -C "$linked" config --worktree remote.preview.fetch '+refs/heads/*:refs/remotes/preview/*'
+  git -C "$linked" config --worktree branch.preview.remote preview
+  git -C "$linked" config --worktree branch.preview.merge refs/heads/main
+  assert_contains "$("$SCRIPT" --list "$linked")" "+0/-1 preview/main"
+
+  printf 'local change\n' > "$repo/local"
+  git -C "$repo" add local
+  git -C "$repo" commit -qm "Local change"
+  assert_equals "reader | local-work | +1/-1 team/main | clean" "$("$SCRIPT" --list "$repo")"
+  output="$("$SCRIPT" "$repo")"
+  assert_contains "$output" "ahead 1, behind 1 relative to team/main"
+  assert_contains "$output" "Local change"
+  assert_excludes "$output" "Remote change"
+  assert_fails "team/main changed on the remote" "$SCRIPT" --squash "$repo" </dev/null
+  assert_requests 0 ""
+
+  # Go beyond the initial history window on a server supporting commit filters.
+  local tree i
+  git -C "$remote" config uploadpack.allowFilter true
+  tree="$(git -C "$writer" rev-parse 'HEAD^{tree}')"
+  for i in {1..35}; do
+    tip="$(git -C "$writer" commit-tree "$tree" -p "$tip" -m "Update $i")"
+  done
+  git -C "$writer" push -q origin "$tip:refs/heads/main"
+  assert_contains "$("$SCRIPT" --list "$repo")" "+1/-36 team/main"
+  assert_equals "$base" "$(git -C "$repo" rev-parse '@{upstream}')"
+}
+
+test_remote_errors() {
+  local workspace="$TMP_DIR/unavailable" repo output err="$TMP_DIR/remote-error"
+  mkdir "$workspace"
+  repo="$workspace/broken"
+  move_scan_repo "$(create_remote_and_clone missing)" "$repo"
+  move_scan_repo "$(create_remote_and_clone reachable)" "$workspace/healthy"
+  git -C "$repo" remote set-url origin "$TMP_DIR/missing-remote"
+  printf 'still report local changes\n' >> "$repo/README.md"
+  : > "$REQUEST_LOG"
+
+  if output="$("$SCRIPT" --list "$workspace" 2>"$err")"; then
+    fail "An unreachable remote must fail the scan"
+  fi
+  assert_equals "2" "$(printf '%s\n' "$output" | awk 'END {print NR}')"
+  assert_contains "$output" "broken | main | remote error origin/main | dirty s:0 u:1 ?:0 !:0"
+  assert_contains "$output" "healthy | main | synced origin/main | clean"
+  assert_contains "$(cat "$err")" "Error:"
+  assert_contains "$(cat "$err")" "broken"
+  assert_contains "$(cat "$err")" "Fix the connection"
+  assert_contains "$(cat "$err")" "--offline"
+  assert_fails "--offline" "$SCRIPT" "$repo"
+  assert_fails "--offline" "$SCRIPT" "$workspace"
+  assert_fails "--offline" "$SCRIPT" --commit "$repo" </dev/null
+  assert_fails "--offline" "$SCRIPT" --squash "$repo" </dev/null
+  assert_requests 0 ""
+  assert_contains "$("$SCRIPT" --list "$repo" --offline)" "synced origin/main | dirty"
+
+  # Offline workflows may still use the mock API, but never check or push to Git.
+  local trace="$TMP_DIR/offline-workflows"
+  output="$(printf 'y\n\ny\n' | GIT_TRACE="$trace" "$SCRIPT" --commit --offline "$repo")"
+  assert_contains "$output" "Commit complete."
+  assert_contains "$output" "pushed: no"
+  assert_requests 3 "$DEFAULT_MODEL"
+  printf 'another change\n' >> "$repo/README.md"
+  git -C "$repo" commit -qam "Another change"
+  : > "$REQUEST_LOG"
+  output="$(printf '\ny\ny\n' | GIT_TRACE="$trace" "$SCRIPT" --offline --squash "$repo")"
+  assert_contains "$output" "Squash complete."
+  assert_contains "$output" "pushed: no"
+  assert_requests 1 "$DEFAULT_MODEL"
+  assert_excludes "$(cat "$trace")" "ls-remote"
+  assert_excludes "$(cat "$trace")" "git fetch"
+  assert_excludes "$(cat "$trace")" "git push"
+
+  # A missing branch is different from a branch with no upstream.
+  git -C "$repo" remote set-url origin "$workspace/healthy-remote.git"
+  git -C "$repo" config branch.main.merge refs/heads/deleted
+  assert_fails "origin/deleted" "$SCRIPT" --list "$repo"
 }
 
 test_commit_flow() {
@@ -486,6 +607,8 @@ main() {
   test_repo_detail
   test_list_mode
   test_list_tracked_workspace
+  test_live_sync
+  test_remote_errors
   test_commit_flow
   test_commit_flow_with_existing_staged_changes
   test_squash_flow

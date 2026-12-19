@@ -5,6 +5,7 @@
 ```bash
 gitstatus                         # Detailed status of this repo, or a workspace scan
 gitstatus --list ~/Workspace      # One line per repository
+gitstatus --list --offline .      # Use cached Git refs without contacting remotes
 gitstatus --commit .              # Review files, stage, commit and optionally push
 gitstatus --squash .              # Combine unpushed commits and optionally push
 gitstatus --models                # List local model choices
@@ -26,7 +27,7 @@ ln -sf "$(pwd)/gitstatus" /usr/local/bin/gitstatus
 
 ## Choose a repository
 
-The path defaults to `.`. A repository root selects just that repository. In an ordinary subdirectory, detailed status, `--commit` and `--squash` use the nearest repository. Detailed status includes the branch, upstream, staged, unstaged, untracked and conflicted files, unpushed commits and diffstats. Sync counts use the local upstream reference. Run `git fetch` first if you need to refresh it.
+The path defaults to `.`. A repository root selects just that repository. In an ordinary subdirectory, detailed status, `--commit` and `--squash` use the nearest repository. Detailed status includes the branch, upstream, staged, unstaged, untracked and conflicted files, unpushed commits and diffstats.
 
 `--list` prints one line per repository. If an ordinary subdirectory contains immediate child repositories or linked worktrees, it lists the enclosing repo first with `(parent)` after its name, then each child. This works even when the parent tracks only a file like `projects/.gitkeep` and ignores the child repos.
 
@@ -42,6 +43,23 @@ gitstatus --commit parent/projects/api
 ```
 
 You can also run `gitstatus` from inside `projects/`. Both `--commit` and `--squash` accept a workspace only when it contains exactly one immediate repo. With zero or multiple repos they stop before making an API request or changing Git state. A gitignored workspace never falls back to the parent repo.
+
+## Live and offline status
+
+Both `gitstatus` and `gitstatus --list` check the current branch's configured upstream on the Git remote by default. Each checks the repositories it displays. For example, if `console` tracks `games/.gitkeep` and `games/` contains two clones, `gitstatus console/games` checks only `console`. The same command with `--list` checks all three.
+
+In a line like `game | main | +0/-1 origin/main | clean`, the local branch is zero commits ahead and one behind. `clean` describes the working tree. A branch without an upstream or a detached checkout shows `no-upstream`. An upstream that is another local branch is compared locally.
+
+`gitstatus` reads the advertised branch tip with `git ls-remote`. If the commit is missing locally, it requests commit history in a temporary bare repository and removes it after comparison. Servers that ignore Git's object filter may transfer file contents too. Status checks leave your branches, remote-tracking refs, index and `FETCH_HEAD` unchanged.
+
+If a remote is unreachable or the upstream branch is missing, the affected row shows `remote error`. The command reports the problem on stderr, finishes the remaining repositories and exits with a nonzero status. Check your connection, credentials and upstream settings, or use `--offline`.
+
+```bash
+gitstatus --offline
+gitstatus --list --offline ~/Workspace
+```
+
+`--offline` uses cached Git refs, which may be stale. For example, an offline run can still say `synced` after a live check finds a newer commit. Run `git fetch` in that repo when you want to update the cache.
 
 ## Choose a model
 
@@ -73,22 +91,24 @@ If the file is missing, unreadable, malformed or has no usable entries, or if `j
 
 ## Commit and squash
 
-### `gitstatus --commit [path]`
+Both workflows check the Git upstream before review. If the check fails, they stop before sending an API request or changing files or commits. `--offline` skips Git remote checks and push prompts. **These workflows still call the configured Responses API** for AI summaries and commit messages.
+
+### `gitstatus --commit [--offline] [path]`
 
 1. Sends each unstaged tracked file's diff and each untracked file's content to the configured Responses API for a short summary, **before** asking whether to stage it.
 2. Stages only the files you accept. Previously staged changes are included. If nothing is staged, the command stops.
 3. Sends the staged diff for a summary and a suggested one-line commit message.
 4. Lets you accept or edit the message, creates the commit and offers to push if there is an upstream.
 
-### `gitstatus --squash [path]`
+### `gitstatus --squash [--offline] [path]`
 
-1. Requires a clean working tree and a branch ahead of its upstream with no commits behind it. If the unpushed commits cancel each other out, the command stops before sending a request.
+1. Requires a clean working tree and a branch ahead of its upstream with no commits behind it. If the live upstream differs from the cached ref, fetch and review the changes first. If the unpushed commits cancel each other out, the command stops before sending a request.
 2. Shows the unpushed commits and sends their log and diffstat to the configured Responses API for a suggested message.
 3. Lets you edit the message and asks for confirmation before replacing the local unpushed commits with one commit.
 4. Rechecks the branch, upstream and working tree before rewriting history. If a hook rejects the new commit, the script restores the original branch tip provided nothing else has moved it.
 5. Offers to push the new commit to the upstream branch.
 
-Both workflows include the repository path in prompts. Check the files and endpoint before starting. Status and `--list` do not send repository data.
+Both workflows include the repository path in prompts. Check the files and endpoint before starting. Status and `--list` never contact the Responses API.
 
 ## Configuration
 
@@ -105,4 +125,4 @@ Both workflows include the repository path in prompts. Check the files and endpo
 
 ## Checks
 
-Run `./scripts/check.sh` with Bash, Git, Python 3, `curl` and `jq`. It checks shell syntax and runs smoke tests with temporary repositories, worktrees, model caches and a loopback mock Responses server. Tests verify the model sent on each request and leave the live OpenAI API untouched.
+Run `./scripts/check.sh` with Bash, Git, Python 3, `curl` and `jq`. It checks shell syntax and runs smoke tests with temporary repositories, local Git remotes, worktrees, model caches and a loopback mock Responses server. Tests cover live and offline comparisons, remote failures and the model sent on each request. They never contact the live OpenAI API.

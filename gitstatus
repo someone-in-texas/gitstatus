@@ -9,6 +9,7 @@ OPENAI_API_BASE="${GITSTATUS_OPENAI_API_BASE:-https://api.openai.com/v1}"
 OPENAI_RESPONSES_URL="${OPENAI_API_BASE%/}/responses"
 OPENAI_TIMEOUT_SECONDS="${GITSTATUS_OPENAI_TIMEOUT_SECONDS:-90}"
 OPENAI_MAX_INPUT_CHARS="${GITSTATUS_OPENAI_MAX_INPUT_CHARS:-18000}"
+OFFLINE=0
 COLOR_ENABLED=0
 RESET=''
 BOLD=''
@@ -66,10 +67,10 @@ section_heading() {
 
 usage() {
   printf '%s\n' "$(section_heading "Usage")"
-  printf '  %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")"
-  printf '  %s %s [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--list")"
-  printf '  %s %s [--model ID | --pick-model] [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--commit")"
-  printf '  %s %s [--model ID | --pick-model] [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--squash")"
+  printf '  %s [--offline] [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")"
+  printf '  %s %s [--offline] [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--list")"
+  printf '  %s %s [--offline] [--model ID | --pick-model] [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--commit")"
+  printf '  %s %s [--offline] [--model ID | --pick-model] [path]\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--squash")"
   printf '  %s %s\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--models | --pick-model")"
   printf '  %s %s\n' "$(style_text "$BOLD" "${PROGRAM_NAME}")" "$(style_text "$BLUE" "--help")"
   printf '\n'
@@ -78,6 +79,10 @@ usage() {
   printf '  %s\n' "Outside a repo or in a gitignored directory, scan immediate child repositories."
   printf '  %s\n' "--list prints one compact line per repository. In ordinary subdirectories"
   printf '  %s\n' "with child repos, it shows the (parent) repo first, then the immediate children."
+  printf '  %s\n' "Check the current branch's remote upstream by default. If a check fails,"
+  printf '  %s\n' "report the error, finish the scan and exit with a nonzero status."
+  printf '  %s\n' "--offline uses cached Git refs and skips push prompts. AI requests still run"
+  printf '  %s\n' "for --commit and --squash."
   printf '  %s\n' "--commit and --squash require a single target repository."
   printf '\n'
   printf '%s\n' "$(section_heading "Models")"
@@ -174,6 +179,70 @@ upstream_name() {
   git -C "$1" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true
 }
 
+remote_error() {
+  printf '%s %s: %s. Fix the connection, credentials or upstream settings, or run with --offline.\n' \
+    "$(style_text "${BOLD}${RED}" "Error:")" "$(repo_name "$1")" "$2" >&2
+  return 1
+}
+
+# Resolve once per repo so the text, color and commit log use the same tip.
+# Git knows the remote name and source ref even if the tracking ref was pruned.
+resolve_upstream() {
+  local repo="$1" branch info refs oid ref
+  UPSTREAM="" UPSTREAM_REMOTE="" UPSTREAM_REF="" UPSTREAM_OID=""
+  branch="$(git -C "$repo" symbolic-ref -q HEAD)" || return 0
+  info="$(git -C "$repo" for-each-ref \
+    --format='%(upstream:short) %(upstream:remotename) %(upstream:remoteref)' "$branch")" || return 1
+  read -r UPSTREAM UPSTREAM_REMOTE UPSTREAM_REF <<< "$info"
+  [[ -n "$UPSTREAM" ]] || return 0
+
+  if [[ "$OFFLINE" -eq 1 || "$UPSTREAM_REMOTE" == '.' ]]; then
+    UPSTREAM_OID="$(git -C "$repo" rev-parse --verify '@{upstream}' 2>/dev/null)" || UPSTREAM=""
+    return 0
+  fi
+
+  if refs="$(GIT_TERMINAL_PROMPT=0 git -C "$repo" ls-remote --exit-code --refs -- \
+      "$UPSTREAM_REMOTE" "$UPSTREAM_REF" </dev/null 2>/dev/null)"; then
+    # ls-remote patterns can also match the tail of a longer ref.
+    while read -r oid ref; do
+      if [[ "$ref" == "$UPSTREAM_REF" ]]; then
+        UPSTREAM_OID="$oid"
+        return 0
+      fi
+    done <<< "$refs"
+  elif [[ "$?" -ne 2 ]]; then
+    remote_error "$repo" "Could not reach the remote for $UPSTREAM"
+    return 1
+  fi
+  remote_error "$repo" "Remote branch $UPSTREAM was not found"
+}
+
+# Only needed for a tip missing locally. Borrow the repo's transport settings,
+# but give Git a separate object store, config, refs and FETCH_HEAD.
+fetch_remote_history() (
+  local repo="$1" dir="$2" depth="$3" file config
+  # A calling Git process may have exported paths into the original checkout.
+  unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_SHALLOW_FILE
+  unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+  if [[ ! -f "$dir/config" ]]; then
+    GIT_DEFAULT_HASH="$(git -C "$repo" rev-parse --show-object-format)" \
+      git init -q --bare --template= "$dir" || return 1
+    for file in config config.worktree; do
+      config="$(git -C "$repo" rev-parse --git-path "$file")" || return 1
+      [[ "$config" == /* ]] || config="$repo/$config"
+      [[ -f "$config" ]] || continue
+      if [[ "$file" == config.worktree && "$(git -C "$repo" config --bool extensions.worktreeConfig)" != true ]]; then
+        continue
+      fi
+      git --git-dir="$dir" config --local --add include.path "$config" || return 1
+    done
+  fi
+  GIT_TERMINAL_PROMPT=0 git -C "$repo" --git-dir="$dir" \
+    -c core.bare=true -c core.hooksPath=/dev/null \
+    fetch -q --no-tags --no-recurse-submodules --no-auto-gc --filter=tree:0 \
+    "$depth" --refmap= -- "$UPSTREAM_REMOTE" "$UPSTREAM_REF" </dev/null 2>/dev/null
+)
+
 upstream_ahead_behind() {
   local repo="$1"
   local upstream="$2"
@@ -225,48 +294,6 @@ status_entry_count() {
   count_nonempty_lines "$(status_lines "$1")"
 }
 
-sync_summary() {
-  local repo="$1"
-  local upstream="$2"
-  local behind ahead counts
-
-  if [[ -z "$upstream" ]]; then
-    printf 'no upstream configured'
-    return
-  fi
-
-  counts="$(upstream_ahead_behind "$repo" "$upstream")"
-  read -r behind ahead <<< "$counts"
-
-  if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
-    printf 'synced with %s' "$upstream"
-  else
-    printf 'ahead %s, behind %s relative to %s' "$ahead" "$behind" "$upstream"
-  fi
-}
-
-sync_color() {
-  local repo="$1"
-  local upstream="$2"
-  local behind ahead counts
-
-  if [[ -z "$upstream" ]]; then
-    printf '%s' "$YELLOW"
-    return
-  fi
-
-  counts="$(upstream_ahead_behind "$repo" "$upstream")"
-  read -r behind ahead <<< "$counts"
-
-  if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
-    printf '%s' "$GREEN"
-  elif [[ "$behind" -gt 0 ]]; then
-    printf '%s' "$RED"
-  else
-    printf '%s' "$YELLOW"
-  fi
-}
-
 working_tree_summary() {
   local repo="$1"
   local staged unstaged untracked conflicts entries
@@ -301,26 +328,6 @@ working_tree_color() {
   fi
 }
 
-sync_compact_summary() {
-  local repo="$1"
-  local upstream="$2"
-  local behind ahead counts
-
-  if [[ -z "$upstream" ]]; then
-    printf 'no-upstream'
-    return
-  fi
-
-  counts="$(upstream_ahead_behind "$repo" "$upstream")"
-  read -r behind ahead <<< "$counts"
-
-  if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
-    printf 'synced %s' "$upstream"
-  else
-    printf '+%s/-%s %s' "$ahead" "$behind" "$upstream"
-  fi
-}
-
 working_tree_compact_summary() {
   local repo="$1"
   local staged unstaged untracked conflicts entries
@@ -346,12 +353,78 @@ unpushed_commit_log() {
   git -C "$repo" log --reverse --date=iso-strict-local --pretty=format:'%ad  %h  %s' "${upstream}..HEAD"
 }
 
-print_compact_repo_status() {
-  local repo="$1"
-  local upstream sync worktree staged unstaged untracked conflicts entries
+# Return counts on the first line, followed by the optional detailed log.
+# Limit temporary objects and the cleanup trap to this comparison.
+compare_upstream() (
+  local repo="$1" format="$2" counts dir objects
+  if ! counts="$(upstream_ahead_behind "$repo" "$UPSTREAM_OID" 2>/dev/null)"; then
+    [[ "$OFFLINE" -eq 0 && "$UPSTREAM_REMOTE" != '.' ]] || return 1
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/gitstatus-history.XXXXXX")" || return 1
+    [[ "$dir" == /* ]] || dir="$PWD/$dir"
+    trap 'rm -rf -- "$dir"' EXIT
+    fetch_remote_history "$repo" "$dir" --depth=32 || return 1
+    # Git takes a colon-separated list of C-quoted paths.
+    objects=${dir//\\/\\\\}
+    objects=${objects//\"/\\\"}
+    objects="\"$objects/objects\"${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}"
+    # Walk from the original repo to join the fetched commits to local history.
+    # A deeper divergence may need more than the initial window.
+    if ! counts="$(GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" upstream_ahead_behind "$repo" "$UPSTREAM_OID" 2>/dev/null)"; then
+      fetch_remote_history "$repo" "$dir" --unshallow || return 1
+      counts="$(GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" upstream_ahead_behind "$repo" "$UPSTREAM_OID")" || return 1
+    fi
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+  fi
+  printf '%s\n' "$counts"
+  if [[ "$format" == 'detail' ]]; then
+    unpushed_commit_log "$repo" "$UPSTREAM_OID"
+  fi
+)
 
-  upstream="$(upstream_name "$repo")"
-  sync="$(sync_summary "$repo" "$upstream")"
+print_repo_status() {
+  local repo="$1" format="$2" suffix="$3"
+  local comparison behind ahead sync sync_style="$YELLOW" commits="" failed=0
+
+  if ! resolve_upstream "$repo"; then
+    failed=1
+  elif [[ -z "$UPSTREAM" ]]; then
+    sync="no upstream configured"
+    [[ "$format" != 'list' ]] || sync="no-upstream"
+  elif comparison="$(compare_upstream "$repo" "$format")"; then
+    read -r behind ahead <<< "$comparison"
+    if [[ "$comparison" == *$'\n'* ]]; then
+      commits="${comparison#*$'\n'}"
+    fi
+    if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
+      sync_style="$GREEN"
+      sync="synced with $UPSTREAM"
+      [[ "$format" != 'list' ]] || sync="synced $UPSTREAM"
+    else
+      [[ "$behind" -eq 0 ]] || sync_style="$RED"
+      sync="ahead $ahead, behind $behind relative to $UPSTREAM"
+      [[ "$format" != 'list' ]] || sync="+$ahead/-$behind $UPSTREAM"
+    fi
+  else
+    remote_error "$repo" "Could not compare HEAD with $UPSTREAM"
+    failed=1
+  fi
+
+  if [[ "$failed" -ne 0 ]]; then
+    sync="remote error $UPSTREAM"
+    sync_style="$RED"
+  fi
+  case "$format" in
+    list) print_list_repo_status "$repo" "$suffix" "$sync" "$sync_style" ;;
+    compact) print_compact_repo_status "$repo" "$sync" "$sync_style" ;;
+    detail) print_detailed_repo_status "$repo" "$sync" "$sync_style" "$commits" ;;
+  esac
+  return "$failed"
+}
+
+print_compact_repo_status() {
+  local repo="$1" sync="$2" sync_style="$3"
+  local worktree staged unstaged untracked conflicts entries
+
   worktree="$(working_tree_summary "$repo")"
   staged="$(staged_count "$repo")"
   unstaged="$(unstaged_count "$repo")"
@@ -366,7 +439,7 @@ print_compact_repo_status() {
   if [[ "$entries" -eq 0 && "$sync" == synced* ]]; then
     print_field "  status:" "clean and ${sync}" "$GREEN"
   else
-    print_field "  sync:" "$sync" "$(sync_color "$repo" "$upstream")"
+    print_field "  sync:" "$sync" "$sync_style"
     print_field "  changes:" "$worktree" "$(working_tree_color "$repo")"
     if [[ "$entries" -ne 0 || "$conflicts" -ne 0 ]]; then
       print_field "  detail:" "${staged} staged, ${unstaged} unstaged, ${untracked} untracked, ${conflicts} conflicted" "$DIM"
@@ -375,13 +448,10 @@ print_compact_repo_status() {
 }
 
 print_list_repo_status() {
-  local repo="$1" suffix="${2:-}"
-  local upstream sync worktree sync_style worktree_style
+  local repo="$1" suffix="$2" sync="$3" sync_style="$4"
+  local worktree worktree_style
 
-  upstream="$(upstream_name "$repo")"
-  sync="$(sync_compact_summary "$repo" "$upstream")"
   worktree="$(working_tree_compact_summary "$repo")"
-  sync_style="$(sync_color "$repo" "$upstream")"
   worktree_style="$(working_tree_color "$repo")"
 
   printf '%s | %s | %s | %s\n' \
@@ -416,13 +486,10 @@ print_plain_file_block() {
 }
 
 print_detailed_repo_status() {
-  local repo="$1"
-  local upstream sync worktree commits staged unstaged untracked conflicts
+  local repo="$1" sync="$2" sync_style="$3" commits="$4"
+  local worktree staged unstaged untracked conflicts
 
-  upstream="$(upstream_name "$repo")"
-  sync="$(sync_summary "$repo" "$upstream")"
   worktree="$(working_tree_summary "$repo")"
-  commits="$(unpushed_commit_log "$repo" "$upstream")"
   staged="$(staged_name_status "$repo")"
   unstaged="$(unstaged_name_status "$repo")"
   untracked="$(untracked_files "$repo")"
@@ -431,12 +498,12 @@ print_detailed_repo_status() {
   print_field "Repository:" "$(repo_name "$repo")" "${BOLD}${MAGENTA}"
   print_field "Location:" "$repo" "$DIM"
   print_field "Branch:" "$(branch_name "$repo")" "$BLUE"
-  if [[ -n "$upstream" ]]; then
-    print_field "Upstream:" "$upstream" "$BLUE"
+  if [[ -n "$UPSTREAM" ]]; then
+    print_field "Upstream:" "$UPSTREAM" "$BLUE"
   else
     print_field "Upstream:" "none" "$YELLOW"
   fi
-  print_field "Remote sync:" "$sync" "$(sync_color "$repo" "$upstream")"
+  print_field "Remote sync:" "$sync" "$sync_style"
   print_field "Working tree:" "$worktree" "$(working_tree_color "$repo")"
 
   print_name_status_block "Staged files:" "$staged"
@@ -786,7 +853,9 @@ run_commit_flow() {
 
   upstream="$(upstream_name "$repo")"
   push_done='no'
-  if [[ -n "$upstream" ]]; then
+  if [[ "$OFFLINE" -eq 1 ]]; then
+    note "Skipping push in offline mode."
+  elif [[ -n "$upstream" ]]; then
     if prompt_yes_no "Push to ${upstream}?" "N"; then
       git -C "$repo" push "$(default_upstream_remote "$upstream")" "HEAD:$(default_upstream_branch "$upstream")"
       push_done='yes'
@@ -811,12 +880,14 @@ run_squash_flow() {
     die "--squash requires a clean working tree"
   fi
 
-  upstream="$(upstream_name "$repo")"
+  upstream="$UPSTREAM"
   [[ -n "$upstream" ]] || die "--squash requires an upstream branch"
 
   branch_ref="$(git -C "$repo" symbolic-ref HEAD)"
   original_head="$(git -C "$repo" rev-parse HEAD)"
-  base="$(git -C "$repo" rev-parse '@{upstream}')"
+  base="$UPSTREAM_OID"
+  [[ "$(git -C "$repo" rev-parse --verify '@{upstream}' 2>/dev/null)" == "$base" ]] \
+    || die "$upstream changed on the remote. Fetch and review the changes before running --squash."
   counts="$(upstream_ahead_behind "$repo" "$base")"
   read -r behind ahead <<< "$counts"
 
@@ -847,7 +918,9 @@ run_squash_flow() {
     return 0
   fi
 
-  if [[ "$(git -C "$repo" symbolic-ref -q HEAD)" != "$branch_ref" ||
+  resolve_upstream "$repo" || return 1
+  if [[ "$UPSTREAM" != "$upstream" || "$UPSTREAM_OID" != "$base" ||
+        "$(git -C "$repo" symbolic-ref -q HEAD)" != "$branch_ref" ||
         "$(git -C "$repo" rev-parse HEAD)" != "$original_head" ||
         "$(git -C "$repo" rev-parse '@{upstream}')" != "$base" ||
         -n "$(status_lines "$repo")" ]]; then
@@ -866,7 +939,7 @@ run_squash_flow() {
   commit_hash="$(git -C "$repo" rev-parse --short HEAD)"
 
   push_done='no'
-  if prompt_yes_no "Push to ${upstream}?" "N"; then
+  if [[ "$OFFLINE" -eq 0 ]] && prompt_yes_no "Push to ${upstream}?" "N"; then
     git -C "$repo" push "$(default_upstream_remote "$upstream")" "HEAD:$(default_upstream_branch "$upstream")"
     push_done='yes'
   fi
@@ -881,7 +954,7 @@ run_squash_flow() {
 run_repo_mode() {
   local mode="$1"
   local model_option="$3"
-  local target repo root=""
+  local target repo root="" format suffix failed=0
   local -a repos=()
 
   IFS= read -r -d '' target < <(canonical_dir "$2") || die "Target path is not a directory: $2"
@@ -913,6 +986,7 @@ run_repo_mode() {
   if [[ "$mode" == 'commit' || "$mode" == 'squash' ]]; then
     [[ "${#repos[@]}" -gt 0 ]] || die "Target does not resolve to a git repository"
     [[ "${#repos[@]}" -eq 1 ]] || die "Target resolves to multiple repositories; pass a single repo path instead"
+    resolve_upstream "${repos[0]}" || return 1
     if [[ "$model_option" == 'pick' ]]; then
       model_menu pick >&2
     fi
@@ -933,20 +1007,24 @@ run_repo_mode() {
     return 0
   fi
 
+  # Status checks must not refresh indexes or lazy-fetch into the user's repos.
+  export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1
+  if [[ "$mode" == 'list' ]]; then
+    format='list'
+  elif [[ -z "$root" ]]; then
+    format='compact'
+  else
+    format='detail'
+  fi
   for repo in "${repos[@]}"; do
-    if [[ "$mode" == 'list' ]]; then
-      if [[ "$repo" == "$root" && "${#repos[@]}" -gt 1 ]]; then
-        print_list_repo_status "$repo" " (parent)"
-      else
-        print_list_repo_status "$repo"
-      fi
-    elif [[ -z "$root" ]]; then
-      print_compact_repo_status "$repo"
-      printf '\n'
-    else
-      print_detailed_repo_status "$repo"
+    suffix=""
+    if [[ "$repo" == "$root" && "${#repos[@]}" -gt 1 ]]; then
+      suffix=" (parent)"
     fi
+    print_repo_status "$repo" "$format" "$suffix" || failed=1
+    [[ "$format" != 'compact' ]] || printf '\n'
   done
+  return "$failed"
 }
 
 main() {
@@ -959,6 +1037,10 @@ main() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --offline)
+        OFFLINE=1
+        export GIT_NO_LAZY_FETCH=1
+        ;;
       --list|--commit|--squash|--models|--list-models)
         [[ "$mode" == 'status' ]] || die "Only one mode flag may be used at a time"
         mode="${1#--}"
