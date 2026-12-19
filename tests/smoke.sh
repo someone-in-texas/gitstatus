@@ -184,6 +184,48 @@ test_list_mode() {
   assert_equals 'line\nbreak\n | main | no-upstream | clean' "$("$SCRIPT" --list "$unusual")"
 }
 
+test_list_tracked_workspace() {
+  local parent="$TMP_DIR/console" workspace child output plain
+  local parent_line="console (parent) | main | no-upstream | clean"
+  local child_line="child repo | main | no-upstream | dirty s:0 u:0 ?:1 !:0"
+  workspace="$parent/my projects"
+  child="$workspace/child repo"
+  git -c init.defaultBranch=main init -q "$parent"
+  setup_git_identity "$parent"
+  mkdir -p "$workspace"
+  printf '/my projects/*\n!/my projects/.gitkeep\n/other/\n' > "$parent/.gitignore"
+  : > "$workspace/.gitkeep"
+  git -C "$parent" add .gitignore 'my projects/.gitkeep'
+  git -C "$parent" commit -qm "Track the workspace placeholder"
+
+  # A repo root and a subdirectory without immediate repos each list just the repo.
+  git -c init.defaultBranch=main init -q "$parent/other"
+  git -c init.defaultBranch=main init -q "$workspace/ordinary/deeper"
+  assert_equals "console | main | no-upstream | clean" "$("$SCRIPT" --list "$parent")"
+  assert_equals "console | main | no-upstream | clean" "$("$SCRIPT" --list "$workspace")"
+
+  : > "$REQUEST_LOG"
+  git -c init.defaultBranch=main init -q "$child"
+  : > "$child/new.txt"
+  output="$("$SCRIPT" --list "$workspace")"
+  assert_equals "$parent_line"$'\n'"$child_line" "$output"
+
+  git -C "$parent" worktree add -q -b feature "$workspace/linked"
+  output="$(cd "$workspace" && GITSTATUS_COLOR=always "$SCRIPT" --list)"
+  assert_has_ansi "$output"
+  plain="$(strip_ansi "$output")"
+  assert_equals "3" "$(printf '%s\n' "$plain" | awk 'END {print NR}')"
+  assert_equals "$parent_line" "${plain%%$'\n'*}"
+  assert_contains "$plain" "$child_line"
+  assert_contains "$plain" "linked | feature | no-upstream | clean"
+
+  # Only listing expands the target to include the children.
+  assert_contains "$("$SCRIPT" "$workspace")" "Repository: console"
+  assert_fails "Nothing is staged for commit" "$SCRIPT" --commit "$workspace" </dev/null
+  assert_fails "requires an upstream branch" "$SCRIPT" --squash "$workspace" </dev/null
+  assert_requests 0 ""
+}
+
 test_commit_flow() {
   local repo output clean_output status_line committed_message
 
@@ -443,6 +485,7 @@ main() {
   test_workspace_scan
   test_repo_detail
   test_list_mode
+  test_list_tracked_workspace
   test_commit_flow
   test_commit_flow_with_existing_staged_changes
   test_squash_flow

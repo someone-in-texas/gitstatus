@@ -26,9 +26,11 @@ ln -sf "$(pwd)/gitstatus" /usr/local/bin/gitstatus
 
 ## Choose a repository
 
-The path defaults to `.`. A repository root or ordinary subdirectory selects the nearest repository. Detailed status includes the branch, upstream, staged, unstaged, untracked and conflicted files, unpushed commits and diffstats. Sync counts use the local upstream reference. Run `git fetch` first if you need to refresh it.
+The path defaults to `.`. A repository root selects just that repository. In an ordinary subdirectory, detailed status, `--commit` and `--squash` use the nearest repository. Detailed status includes the branch, upstream, staged, unstaged, untracked and conflicted files, unpushed commits and diffstats. Sync counts use the local upstream reference. Run `git fetch` first if you need to refresh it.
 
-If the path is outside a repository or the enclosing repository ignores it, `gitstatus` scans **immediate child directories** for repository roots and linked worktrees. It skips bare repositories and does not recurse. Use `--list` for one line per repo.
+`--list` prints one line per repository. If an ordinary subdirectory contains immediate child repositories or linked worktrees, it lists the enclosing repo first with `(parent)` after its name, then each child. This works even when the parent tracks only a file like `projects/.gitkeep` and ignores the child repos.
+
+If the path is outside a repository or the enclosing repository ignores the directory itself, `gitstatus` scans **only the immediate children** for repository roots and linked worktrees. All scans skip bare repositories and do not recurse.
 
 For example, suppose `parent/.gitignore` contains `/projects/` and `projects/` holds two independent clones named `api` and `web`.
 

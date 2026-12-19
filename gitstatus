@@ -76,7 +76,8 @@ usage() {
   printf '%s\n' "$(section_heading "Behavior")"
   printf '  %s\n' "If path is a git repository (default: .), show detailed status for that repo."
   printf '  %s\n' "Outside a repo or in a gitignored directory, scan immediate child repositories."
-  printf '  %s\n' "--list prints one compact line per repository."
+  printf '  %s\n' "--list prints one compact line per repository. In ordinary subdirectories"
+  printf '  %s\n' "with child repos, it shows the (parent) repo first, then the immediate children."
   printf '  %s\n' "--commit and --squash require a single target repository."
   printf '\n'
   printf '%s\n' "$(section_heading "Models")"
@@ -374,7 +375,7 @@ print_compact_repo_status() {
 }
 
 print_list_repo_status() {
-  local repo="$1"
+  local repo="$1" suffix="${2:-}"
   local upstream sync worktree sync_style worktree_style
 
   upstream="$(upstream_name "$repo")"
@@ -384,7 +385,7 @@ print_list_repo_status() {
   worktree_style="$(working_tree_color "$repo")"
 
   printf '%s | %s | %s | %s\n' \
-    "$(style_text "${BOLD}${MAGENTA}" "$(repo_name "$repo")")" \
+    "$(style_text "${BOLD}${MAGENTA}" "$(repo_name "$repo")$suffix")" \
     "$(style_text "$BLUE" "$(branch_name "$repo")")" \
     "$(style_text "$sync_style" "$sync")" \
     "$(style_text "$worktree_style" "$worktree")"
@@ -880,7 +881,7 @@ run_squash_flow() {
 run_repo_mode() {
   local mode="$1"
   local model_option="$3"
-  local target repo root="" scan="no"
+  local target repo root=""
   local -a repos=()
 
   IFS= read -r -d '' target < <(canonical_dir "$2") || die "Target path is not a directory: $2"
@@ -900,8 +901,10 @@ run_repo_mode() {
 
   if [[ -n "$root" ]]; then
     repos+=("$root")
-  else
-    scan="yes"
+  fi
+  # A tracked subdirectory can contain independent repos. Only --list
+  # expands such a target, and an explicit repo root still selects itself.
+  if [[ -z "$root" || ( "$mode" == 'list' && "$target" != "$root" ) ]]; then
     while IFS= read -r -d '' repo; do
       repos+=("$repo")
     done < <(collect_first_level_repo_roots "$target")
@@ -932,8 +935,12 @@ run_repo_mode() {
 
   for repo in "${repos[@]}"; do
     if [[ "$mode" == 'list' ]]; then
-      print_list_repo_status "$repo"
-    elif [[ "$scan" == 'yes' ]]; then
+      if [[ "$repo" == "$root" && "${#repos[@]}" -gt 1 ]]; then
+        print_list_repo_status "$repo" " (parent)"
+      else
+        print_list_repo_status "$repo"
+      fi
+    elif [[ -z "$root" ]]; then
       print_compact_repo_status "$repo"
       printf '\n'
     else
